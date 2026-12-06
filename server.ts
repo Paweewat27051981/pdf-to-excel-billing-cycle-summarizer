@@ -230,6 +230,110 @@ async function startServer() {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
+  // ===================== 🔒 ด่านกันข้ามสาขา (r47, 6 ธ.ค.69) =====================
+  // เดิม server เชื่อ branchId ที่หน้าเว็บส่งมา -> บัญชีสาขาที่ล็อกอินแล้วยิง API อ่าน/แก้/ลบข้อมูลสาขาอื่นได้
+  //   (เช่น /api/state ไม่ส่ง branchId = ได้ทุกสาขา, กดคำนวณใหม่ทั้งรอบ = คิดใบทุกสาขาใหม่)
+  // "สาขากว้าง" (HQ / บัญชีระบบ / admin ราคา) = ทำงานข้ามสาขาได้เหมือนเดิม (ตรงกับ noteBranchFor/bankCtx/return-fee)
+  // "สาขาปกติ" = ล็อกไว้ที่สาขาตัวเองเสมอ ไม่ว่าหน้าเว็บจะส่งอะไรมา:
+  //   1) query.branchId ถูกแทนด้วยสาขาตัวเองทุกครั้ง (ไม่ส่ง = สาขาตัวเอง ไม่ใช่ "ทุกสาขา")
+  //   2) body.branchId ถูกแทนด้วยสาขาตัวเอง (+ เติมให้ในคำขอที่ "ไม่ส่ง = ทุกสาขา" เช่นคำนวณใหม่)
+  //   3) แก้/ลบรายการตาม id ได้เฉพาะรายการของสาขาตัวเอง (ตรวจกับข้อมูลจริงใน server)
+  //   4) งานระดับบริษัทที่หน้าจอให้เฉพาะ HQ (ปิด/เปิด/ลบรอบ, หน้าทดลองค่าจ้างน้ำมัน) -> 403
+  // ⚠️ ทุกอย่างอิงสิ่งที่หน้าจอปัจจุบันทำอยู่แล้ว (หน้าเว็บสาขาส่งสาขาตัวเองเสมอ) -> การใช้งานปกติไม่เปลี่ยน
+  // collection ที่มี branchId ทุกรายการ (ตรวจ snapshot จริง 10,000+ รายการ ไม่มีตัวไหนขาด branchId)
+  const BRANCH_OWNED: Record<string, keyof DatabaseState> = {
+    'vehicles': 'vehicles', 'fuel': 'fuelEntries', 'deductions': 'deductions',
+    'money-categories': 'moneyCategories', 'manual-box-senders': 'manualBoxSenders',
+    'receiver-groups': 'receiverGroups', 'receiver-aliases': 'receiverGroupAliases',
+    'conversion-rules': 'conversionRules', 'destination-overrides': 'destinationOverrides',
+    'trips': 'tripDocuments', 'rate-masters': 'rateMasters', 'rate-overrides': 'rateOverrides',
+  };
+  const ownedAlt = Object.keys(BRANCH_OWNED).map((s) => s.replace(/-/g, '\\-')).join('|');
+  const RE_BY_ID = new RegExp(`^/api/(${ownedAlt})/([^/]+)$`);          // PUT/DELETE /api/<col>/:id
+  const RE_BULK = new RegExp(`^/api/(${ownedAlt})/bulk-delete$`);       // POST /api/<col>/bulk-delete
+  const RE_CREATE = new RegExp(`^/api/(${ownedAlt})$`);                 // POST /api/<col> (สร้างใหม่)
+  // คำขอที่ "ไม่ส่ง branchId = ทำทุกสาขา" -> สาขาปกติต้องถูกเติมสาขาตัวเองให้เสมอ
+  const RE_INJECT = /^\/api\/(cycles\/[^/]+\/(recalculate|rate-impact)|trips\/preview|import-fuel|import-excel)$/;
+  const isWideBranch = (b: any) => !!(b?.isHQ || b?.isSystemUser || b?.canEditRates);
+  app.use('/api', async (req: any, res, next) => {
+    try {
+      // endpoint สาธารณะ (login/config/agent/รูป) ไม่ล็อกสาขา — ไม่งั้น token ค้างของสาขาเก่าไปทับ branchId ตอน login (รีวิว r47)
+      if (isPublicApi(req.method, req.baseUrl + req.path)) return next();
+      const sess = getSession(req);
+      if (!sess) {
+        // ด่าน login กลาง (ด้านบน) ปฏิเสธไปแล้ว — กันซ้ำอีกชั้น (Codex P1 r47): ไม่มี session ผ่านได้ทางเดียว
+        //   คือ agent/สคริปต์สำรองอ่าน GET /api/state ด้วย x-agent-token (ไม่มีสาขาให้ล็อก)
+        const p0 = (req.baseUrl + req.path).toLowerCase().replace(/\/+$/, '');
+        const m0 = req.method === 'HEAD' ? 'GET' : req.method;
+        if (m0 === 'GET' && p0 === '/api/state' && isAgentTokenOk(req)) return next();
+        return res.status(401).json({ error: 'กรุณาเข้าสู่ระบบใหม่ (เซสชันหมดอายุ)' });
+      }
+      // ⚠️ ห้าม await getDb() ตรงนี้ทุกคำขอ (บทเรียน getdb-timeout-lock) — ใช้แค่ cache ที่พร้อมแล้ว
+      //    ไม่มี cache (boot ใหม่ไม่มี snapshot) -> ตัดสิน "กว้าง/ปกติ" จากธงใน session แทน; handler มีด่านของตัวเองอยู่แล้ว
+      const db = await peekCacheAsync();
+      const me = db ? db.branches.find((b) => b.id === sess.branchId) : null;
+      // บัญชีถูกปิด/ลบระหว่างที่ token ยังไม่หมดอายุ -> ตัดทันที (เดิมใช้ต่อได้ถึง 30 วัน)
+      if (db && (!me || me.status !== 'active')) return res.status(401).json({ error: 'บัญชีนี้ถูกปิดใช้งานหรือถูกลบแล้ว — กรุณาเข้าสู่ระบบใหม่' });
+      if (me ? isWideBranch(me) : (sess.isHQ || sess.canEditRates)) return next();
+      const myId = me ? me.id : sess.branchId;
+
+      const p = (req.baseUrl + req.path).toLowerCase().replace(/\/+$/, '');
+      const m = req.method === 'HEAD' ? 'GET' : req.method;
+      const deny = (msg: string) => res.status(403).json({ error: msg });
+      // body ที่เป็น array/ค่าเดี่ยว = หลบการล็อก branchId ได้ (เช่น [] -> คำนวณใหม่ทุกสาขา) — หน้าเว็บส่ง object เสมอ (รีวิว r47)
+      if (req.body !== undefined && (req.body === null || typeof req.body !== 'object' || Array.isArray(req.body))) {
+        return res.status(400).json({ error: 'รูปแบบข้อมูลไม่ถูกต้อง' });
+      }
+
+      // 4) งานระดับบริษัท (หน้าจอซ่อนไว้ให้เฉพาะ HQ อยู่แล้ว)
+      if ((m === 'PUT' || m === 'DELETE') && /^\/api\/cycles\/[^/]+$/.test(p)) return deny('ปิด/เปิด/ลบรอบ ทำได้เฉพาะ HQ หรือผู้ดูแลระบบ');
+      if (p === '/api/experimental' || p.startsWith('/api/experimental/')) return deny('หน้านี้สำหรับ HQ หรือผู้ดูแลระบบเท่านั้น');
+      // ตั้งค่า: หน้าจอสาขาเปลี่ยนได้แค่ "โมเดล AI" -> รับเฉพาะคีย์นั้น (กันยัดค่าอื่นลง settings ของทั้งบริษัท)
+      if (m === 'PUT' && p === '/api/settings') {
+        const keys = Object.keys(req.body || {});
+        if (keys.some((k) => k !== 'geminiModel')) return deny('สาขาเปลี่ยนได้เฉพาะโมเดล AI');
+        return next();
+      }
+
+      // 1) query: ล็อกเป็นสาขาตัวเองเสมอ
+      req.query.branchId = myId;
+      req.branchScoped = true;   // บอก handler ว่าเป็นสาขาปกติ (เช่น state กรองประวัติราคา/ข้อมูลทดลอง)
+      // 2) body: แทน/เติมสาขาตัวเอง (ถึงตรงนี้ body เป็น object ธรรมดาแน่นอน)
+      const body = req.body;
+      if (body) {
+        const inject = m === 'POST' && (RE_INJECT.test(p) || RE_CREATE.test(p));
+        if (inject || Object.prototype.hasOwnProperty.call(body, 'branchId')) body.branchId = myId;
+      }
+      // 3) แก้/ลบตาม id: รายการต้องเป็นของสาขาตัวเอง
+      //    ตรวจกับข้อมูลที่ verify กับ Firebase แล้ว (getDb) ไม่ใช่ snapshot — snapshot อาจยังไม่มีรายการที่เพิ่งสร้าง
+      //    (เฉพาะคำขอแก้/ลบเท่านั้น ซึ่ง handler ก็ await getDb() เป็นอย่างแรกอยู่แล้ว ไม่เพิ่มจุดรอ Firebase)
+      //    ไม่พบรายการ = 404 (กัน DELETE ตาม id ที่ handler ลบทิ้งโดยไม่ดูว่ามีอยู่จริงไหม)
+      let mm: RegExpExecArray | null;
+      const byId = (m === 'PUT' || m === 'DELETE') && (mm = RE_BY_ID.exec(p)) && mm[2] !== 'bulk-delete' ? mm : null;
+      const bulk = m === 'POST' ? RE_BULK.exec(p) : null;
+      if (byId || bulk) {
+        const vdb = await getDb();
+        const find = (key: keyof DatabaseState, id: string) => ((vdb[key] as any[]) || []).find((x) => x && x.id === id);
+        if (byId) {
+          // id จาก path จริง (ไม่ lowercase) — id มีตัวพิมพ์ใหญ่ได้
+          let rawId = '';
+          try { rawId = decodeURIComponent((req.baseUrl + req.path).replace(/\/+$/, '').split('/').pop() || ''); }
+          catch { return res.status(400).json({ error: 'รหัสรายการไม่ถูกต้อง' }); }
+          const rec = find(BRANCH_OWNED[byId[1]], rawId);
+          if (!rec) return res.status(404).json({ error: 'ไม่พบรายการ' });
+          if (rec.branchId !== myId) return deny('รายการนี้เป็นของสาขาอื่น — แก้/ลบไม่ได้');
+        } else if (bulk) {
+          const ids: any[] = Array.isArray(body?.ids) ? body.ids : [];
+          const foreign = ids.filter((id) => { const rec = find(BRANCH_OWNED[bulk[1]], String(id)); return !rec || rec.branchId !== myId; });
+          if (foreign.length) return deny(`มี ${foreign.length} รายการเป็นของสาขาอื่นหรือไม่มีอยู่แล้ว — ลบไม่ได้ (โหลดหน้าใหม่แล้วลองอีกครั้ง)`);
+        }
+      }
+      return next();
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
   // ===================== CONFIG =====================
   app.get('/api/config', (_req, res) => {
     res.json({ aiEnabled: isAiEnabled(), storage: 'granular-v2' });
@@ -1169,6 +1273,12 @@ async function startServer() {
         destinationOverrides: inBranch(db.destinationOverrides),
         moneyCategories: inBranch(db.moneyCategories),
         tripDistances: inBranch(db.tripDistances || []),
+        // ประวัติราคาไม่มี branchId ในตัว -> สาขาปกติ (r47) ได้เฉพาะประวัติของราคาสาขาตัวเอง · HQ/admin เหมือนเดิม
+        rateMasterHistory: (req as any).branchScoped
+          ? (() => { const mine = new Set(inBranch(db.rateMasters).map((r) => r.id)); return (db.rateMasterHistory || []).filter((h) => mine.has(h.rateMasterId)); })()
+          : db.rateMasterHistory,
+        // ข้อมูลหน้าทดลองค่าจ้างน้ำมัน (ทั้งบริษัท) — หน้านั้นเปิดได้เฉพาะ HQ/admin -> สาขาปกติไม่ได้รับทาง state (r47)
+        ...((req as any).branchScoped ? { oilPrices: [], mountainRoutes: [], fuelPolicy: undefined } : {}),
         // หมายเหตุพิมพ์มือ = ข้อความอิสระ + ชื่อคน -> ส่งให้เฉพาะคนที่ล็อกอินแล้ว (ด่านกลางบังคับ login ตั้งแต่ r46 แต่ยังกรองตามสาขาต่อ) (Codex P2)
         //   สาขาปกติได้เฉพาะของสาขาตัวเอง (ไม่เชื่อ branchId จาก query) · admin/HQ ได้ตามสาขาที่ขอ
         tripNotes: (() => {
