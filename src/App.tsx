@@ -3424,7 +3424,10 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
     if (!prev.createdCount && !prev.updatedCount && !importCycleId) {
       clearFile();
       return alertBox('ไม่มีอะไรต้องเปลี่ยน', [
-        `ราคาในไฟล์ตรงกับระบบทั้งหมด (${prev.sameCount} รายการ)`,
+        `ราคาในไฟล์ตรงกับระบบ ${prev.sameCount} รายการ`,
+        // เดิมไม่บอกว่ามีแถวถูกข้าม -> ทีมเห็น "ไม่มีอะไรต้องเปลี่ยน" ทั้งที่ราคาไม่อัปเดต (เหตุจริง เชียงราย 6 ธ.ค.69)
+        ...(prev.ambiguousCount ? [`⚠️ ข้าม ${prev.ambiguousCount} แถว: ในระบบมีราคาเงื่อนไขเหมือนกันหลายรายการ แยกไม่ออกว่าจะอัปเดตตัวไหน — แก้ในหน้า Master โดยตรง`, ...(prev.ambiguous || []).slice(0, 10).map((x: string) => `   • ${x}`)] : []),
+        ...(prev.blockedByFutureCount ? [`⚠️ ข้าม ${prev.blockedByFutureCount} แถว: มีราคาตั้งล่วงหน้าไว้แล้ว — แก้ในหน้า Master โดยตรง`, ...(prev.blockedByFuture || []).slice(0, 10).map((x: string) => `   • ${x}`)] : []),
         ...(prev.missingCount ? [`มีในระบบแต่ไม่มีในไฟล์ ${prev.missingCount} รายการ — คงไว้ตามเดิม`] : []),
         ...(prev.unknownNames || []).map((x: string) => `⚠️ ${x}`),
         ...((prev.unknownNameCount ?? 0) > (prev.unknownNames?.length ?? 0) ? [`⚠️ ...และชื่อที่ไม่เคยพบอีก ${prev.unknownNameCount - prev.unknownNames.length} รายการ`] : []),
@@ -3440,7 +3443,7 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
       `<div style="text-align:left;font-size:13px;line-height:1.7">`,
       // บอกให้ชัดว่าเขียนลงที่ไหน — คนละผลลัพธ์กันมาก (รอบเดียว vs ทุกรอบ)
       importCycleId
-        ? `<div style="background:#ECFDF5;border:1px solid #6EE7B7;border-radius:8px;padding:6px 10px;margin-bottom:8px">🔑 ลง <b>ราคาเฉพาะรอบ "${esc(cycle?.name || '')}"</b> — ราคาเดิมของรอบก่อนหน้าไม่เปลี่ยน<div style="color:#047857;font-size:12px">รอบถัดไปที่เปิดใหม่จะสืบทอดราคานี้ไปเอง จนกว่าจะนำเข้าไฟล์ใหม่${prev.createdCount ? ` · ปลายทางใหม่ ${prev.createdCount} รายการจะถูกเพิ่มเข้าราคาหลักด้วย โดยเริ่มมีผล ${esc(cycle?.startDate || '')}` : ''}</div></div>`
+        ? `<div style="background:#ECFDF5;border:1px solid #6EE7B7;border-radius:8px;padding:6px 10px;margin-bottom:8px">🔑 ลง <b>ราคาเฉพาะรอบ "${esc(cycle?.name || '')}"</b> — ราคาเดิมของรอบก่อนหน้าไม่เปลี่ยน<div style="color:#047857;font-size:12px">รอบถัดไปที่เปิดใหม่จะสืบทอดราคานี้ไปเอง จนกว่าจะนำเข้าไฟล์ใหม่${prev.cappedCount ? ` (ยกเว้น ${prev.cappedCount} รายการที่มีราคาตั้งล่วงหน้าไว้ — ดูกรอบเหลืองด้านล่าง)` : ''}${prev.createdCount ? ` · ปลายทางใหม่ ${prev.createdCount} รายการจะถูกเพิ่มเข้าราคาหลักด้วย โดยเริ่มมีผล ${esc(cycle?.startDate || '')}` : ''}</div></div>`
         : `<div style="background:#FEF3C7;border:1px solid #FCD34D;border-radius:8px;padding:6px 10px;margin-bottom:8px">⚠️ ลง <b>ราคาหลัก (ทุกรอบ)</b> — มีผลกับทุกงวดที่ไม่มีราคาเฉพาะรอบ<div style="color:#92400E;font-size:12px">ถ้าต้องการให้มีผลเฉพาะงวดเดียว ให้กดแท็บ "ราคาเฉพาะรอบ" ก่อนนำเข้า</div></div>`,
       // ด่านเตือนชื่ออำเภอ (16 ต.ค.69: "ตะพานพิน" สะกดผิด + แถว "เมืองX" ซ้อน "เมือง" ทำใบค้างราคาเก่า) — แสดงก่อนให้กดยืนยัน
       (prev.unknownNames?.length || prev.nearDuplicates?.length)
@@ -3452,7 +3455,23 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
             rows(prev.nearDuplicates, prev.nearDuplicateCount ?? prev.nearDuplicates.length, 10, (x: any) => `<div>• ${esc(x)}</div>`) : '') +
           `<div style="color:#991B1B;font-size:12px;margin-top:4px">แก้ชื่อในไฟล์ให้ตรงกับใบจัสทราน หรือปิดแถวเก่าในหน้า Master ก่อน แล้วค่อยนำเข้า</div></div>`
         : '',
-      `<div><b>🆕 เพิ่มใหม่ ${prev.createdCount}</b> · <b>🔄 อัปเดตราคา ${prev.updatedCount}</b> · ${importCycleId ? `<b>🔒 ล็อกราคาเดิมไว้กับรอบ ${prev.sameCount}</b>` : `⏸️ เท่าเดิม ${prev.sameCount}`}</div>`,
+      // แถวที่ถูกข้าม — ต้องเห็นก่อนกดยืนยัน (เดิมเห็นแค่ตอนนำเข้าเสร็จ / ไม่เห็นเลยในโหมดรอบ)
+      (prev.ambiguousCount || prev.blockedByFutureCount)
+        ? `<div style="background:#FEF2F2;border:1px solid #FCA5A5;border-radius:8px;padding:6px 10px;margin-bottom:8px">` +
+          `<b style="color:#B91C1C">⚠️ ข้าม ${(prev.ambiguousCount || 0) + (prev.blockedByFutureCount || 0)} แถว — แถวเหล่านี้จะไม่ถูกอัปเดต</b>` +
+          (prev.ambiguousCount ? `<div style="margin-top:4px"><b>ในระบบมีราคาเงื่อนไขเหมือนกันหลายรายการ แยกไม่ออก ${prev.ambiguousCount}</b></div>` +
+            rows(prev.ambiguous || [], prev.ambiguousCount, 10, (x: any) => `<div>• ${esc(x)}</div>`) : '') +
+          (prev.blockedByFutureCount ? `<div style="margin-top:4px"><b>มีราคาตั้งล่วงหน้าไว้แล้ว ${prev.blockedByFutureCount}</b></div>` +
+            rows(prev.blockedByFuture || [], prev.blockedByFutureCount, 10, (x: any) => `<div>• ${esc(x)}</div>`) : '') +
+          `<div style="color:#991B1B;font-size:12px;margin-top:4px">แก้ในหน้า Master (ปิดหรือลบแถวที่ซ้ำ) แล้วนำเข้าใหม่</div></div>`
+        : '',
+      prev.cappedCount
+        ? `<div style="background:#FEF3C7;border:1px solid #FCD34D;border-radius:8px;padding:6px 10px;margin-bottom:8px">` +
+          `<b style="color:#92400E">📅 ${prev.cappedCount} รายการมีราคาตั้งล่วงหน้าไว้แล้ว</b>` +
+          `<div style="color:#92400E;font-size:12px">ราคาใหม่จากไฟล์จะใช้ถึงวันก่อนราคาที่ตั้งไว้เริ่ม หลังจากนั้นระบบใช้ราคาที่ตั้งล่วงหน้า</div>` +
+          rows(prev.capped || [], prev.cappedCount, 10, (x: any) => `<div>• ${esc(x)}</div>`) + `</div>`
+        : '',
+      `<div><b>🆕 เพิ่มใหม่ ${prev.createdCount}</b> · <b>🔄 อัปเดตราคา ${prev.updatedCount}</b> ·${importCycleId ? `<b>🔒 ล็อกราคาเดิมไว้กับรอบ ${prev.sameCount}</b>` : `⏸️ เท่าเดิม ${prev.sameCount}`}</div>`,
       prev.missingCount ? `<div style="color:#64748b">ℹ️ มีในระบบแต่ไม่มีในไฟล์ ${prev.missingCount} รายการ — คงไว้ตามเดิม (ไม่ลบ)</div>` : '',
       prev.updated?.length ? `<div style="margin-top:10px"><b>🔄 ราคาที่จะเปลี่ยน</b></div>` +
         rows(prev.updated, prev.updatedCount, 15, (u: any) => {
@@ -3463,7 +3482,7 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
           return `<div>${esc(u.label)} ${pr}${th}</div>`;
         }) : '',
       prev.created?.length ? `<div style="margin-top:10px"><b>🆕 ราคาที่จะเพิ่ม</b></div>` +
-        rows(prev.created, prev.createdCount, 10, (c: any) => `<div>${esc(c.label)} <b>${money(c.price)}</b></div>`) : '',
+        rows(prev.created, prev.createdCount, 10, (c: any) => `<div>${esc(c.label)} <b>${money(c.price)}</b>${c.effectiveTo ? ` <span style="color:#92400E">· ใช้ถึง ${esc(c.effectiveTo)}</span>` : ''}</div>`) : '',
       `</div>`,
     ].join('');
     const ok = await confirmAction({

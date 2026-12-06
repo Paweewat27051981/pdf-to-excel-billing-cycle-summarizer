@@ -2280,17 +2280,69 @@ async function startServer() {
         return o ? { price: Number(o.price), pieceThreshold: o.pieceThreshold ?? null } : { price: Number(m.price), pieceThreshold: m.pieceThreshold ?? null };
       };
 
+      // กันราคาซ้อนกับ "แถวเดิมที่ตั้งวันมีผลล่วงหน้า" (เหตุจริง เชียงราย 3-6 ธ.ค.69):
+      //   มีแถวกุญแจเดียวกัน effectiveFrom 2026-12-01 อยู่แล้ว แต่นำเข้าโหมดรอบ พ.ย. 16-31 (เทียบวันที่ 11-16)
+      //   มองไม่เห็นแถวนั้น -> สร้างแถวใหม่ ef 11-16 ที่ "ไม่มีวันหมดอายุ" -> ตั้งแต่ 1 ธ.ค. ทุกอำเภอมี 2 แถว
+      //   -> นำเข้ารอบ ธ.ค./โหมดราคาหลักครั้งถัดไปข้ามทั้งหมด (ซ้ำแยกไม่ออก) = ราคาไม่อัปเดตเงียบ ๆ
+      // แก้: แถวที่สร้างใหม่ให้ใช้ได้ "ถึงวันก่อนแถวล่วงหน้าเริ่ม" -> แถวใหม่กับแถวล่วงหน้าไม่ซ้อนกันวันไหนเลย
+      //   ราคาเดิมที่ตั้งล่วงหน้าไม่ถูกแตะ (ทั้งราคาและวันที่) — หลังวันนั้นระบบคิดตามราคาที่ตั้งล่วงหน้า
+      //   (เหมือนพฤติกรรมเดิม: ตอนมี 2 แถว การคำนวณก็หยิบแถวล่วงหน้าอยู่แล้ว ต่างกันแค่ไม่ค้างแถวซ้ำ)
+      // (ไม่ได้กันการซ้อนกับ "แถวประวัติที่หมดอายุแล้ว" ย้อนหลัง — เป็นพฤติกรรมเดิมของโหมดราคาหลัก)
+      const isYmd = (d: any): d is string => {
+        if (typeof d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+        const t = new Date(`${d}T00:00:00Z`);
+        return !isNaN(t.getTime()) && t.toISOString().slice(0, 10) === d; // กัน 2026-13-01 / 2026-02-30
+      };
+      const dayBefore = (d: string) => {
+        const t = new Date(`${d}T00:00:00Z`);
+        t.setUTCDate(t.getUTCDate() - 1);
+        return t.toISOString().slice(0, 10);
+      };
+      // กุญแจ -> แถวที่ยังไม่ถึงวันมีผล ณ วันที่ใช้เทียบ (ใช้เงื่อนไขเดียวกับ inEffect: effectiveFrom > today)
+      //   วันที่ใช้ตัดอายุ = 10 ตัวแรกของ effectiveFrom (เผื่อข้อมูลเก่าเก็บเป็น ISO timestamp)
+      //   แถวที่วันที่อ่านไม่ได้ -> ไม่นับ (ไม่โยน error ทั้งการนำเข้า)
+      const futureRows = new Map<string, { row: RateMaster; from: string }[]>();
+      for (const r of all) {
+        if (r.status === 'inactive' || !r.effectiveFrom || r.effectiveFrom <= today) continue;
+        const from = String(r.effectiveFrom).slice(0, 10);
+        if (!isYmd(from)) continue;
+        const k = keyOf(r);
+        if (!futureRows.has(k)) futureRows.set(k, []);
+        futureRows.get(k)!.push({ row: r, from });
+      }
+      // วันเริ่มของแถวที่จะสร้าง (ต้องตรงกับตอนเขียนจริงด้านล่าง): โหมดรอบ = วันเริ่มรอบ, โหมดหลัก = ค่าจากไฟล์/2020-01-01
+      const newRowFrom = (r: any) => (cycForDate?.startDate) || r.effectiveFrom || '2020-01-01';
+
       const created: any[] = [], updated: any[] = [], same: any[] = [];
       const seenKeys = new Set<string>();
       const dupInFile: string[] = [];
       const ambiguousRows: string[] = [];
+      const cappedRows: string[] = [];
+      const blockedByFuture: string[] = [];
       for (const r of rates) {
         const k = keyOf(r);
         if (seenKeys.has(k)) { dupInFile.push(label(r)); continue; } // แถวซ้ำในไฟล์เอง -> ใช้ตัวแรก
         seenKeys.add(k);
         if (ambiguous.has(k)) { ambiguousRows.push(label(r)); continue; } // ซ้ำในระบบ -> ข้าม ให้แก้มือ
         const old = byKey.get(k);
-        if (!old) { created.push({ key: k, row: r, label: label(r), price: r.price }); continue; }
+        if (!old) {
+          const futs = futureRows.get(k) || [];
+          let capTo: string | null = null;
+          // แถวล่วงหน้าที่เริ่ม "ภายในรอบนี้" -> ต้องล็อกราคาในไฟล์ให้แถวนั้นด้วย (เขียน override รอบนี้)
+          //   ไม่งั้นครึ่งหลังของรอบคิดราคาหลักของแถวล่วงหน้า ไม่ใช่ราคาในไฟล์ (code-review 6 ธ.ค.69)
+          let lockFuture: RateMaster[] = [];
+          if (futs.length) {
+            const fut = futs.reduce((a, b) => (b.from < a ? b.from : a), futs[0].from);
+            capTo = dayBefore(fut); // (parser ไม่มีคอลัมน์วันหมดอายุ — effectiveTo ในไฟล์เป็น null เสมอ)
+            // เริ่มไม่ทันก่อนแถวล่วงหน้า = สร้างไม่ได้โดยไม่ซ้อน -> ไม่แตะ ให้แก้ที่หน้า Master
+            if (capTo < newRowFrom(r)) { blockedByFuture.push(`${label(r)} (มีราคาตั้งไว้เริ่ม ${fut})`); continue; }
+            if (cyc?.endDate) lockFuture = futs.filter((f) => f.from <= cyc.endDate).map((f) => f.row);
+            cappedRows.push(`${label(r)} ใช้ถึง ${capTo}` +
+              (lockFuture.length ? ` (ส่วนที่เหลือของรอบล็อกราคานี้ให้ราคาที่ตั้งล่วงหน้าด้วย)` : ''));
+          }
+          created.push({ key: k, row: r, label: label(r), price: r.price, capTo, lockFuture });
+          continue;
+        }
         // จุดตัดชิ้นไม่อยู่ในกุญแจ (แก้จุดตัด = แก้ราคาเดิม ไม่ใช่สร้างใหม่) จึงต้องเทียบตรงนี้ด้วย
         const thrOf = (x: any) => (x.pieceThreshold == null || x.pieceThreshold === '' ? null : Number(x.pieceThreshold));
         // โหมดรอบ: เทียบกับ "ราคาที่รอบนี้คิดจริง" (override ถ้ามี) ไม่ใช่ราคา Master
@@ -2319,7 +2371,11 @@ async function startServer() {
         branchId,
         createdCount: created.length, updatedCount: updated.length,
         sameCount: same.length, missingCount: missing.length,
-        created: created.slice(0, 100).map((c) => ({ label: c.label, price: c.price })),
+        created: created.slice(0, 100).map((c) => ({ label: c.label, price: c.price, ...(c.capTo ? { effectiveTo: c.capTo } : {}) })),
+        cappedCount: cappedRows.length,
+        capped: cappedRows.slice(0, 50),
+        blockedByFutureCount: blockedByFuture.length,
+        blockedByFuture: blockedByFuture.slice(0, 50),
         updated: updated.slice(0, 100).map((u) => ({ label: u.label, oldPrice: u.oldPrice, newPrice: u.newPrice,
           oldThreshold: u.oldThreshold, newThreshold: u.newThreshold })),
         missing: missing.slice(0, 100),
@@ -2337,6 +2393,8 @@ async function startServer() {
           ...(nameWarn.nearDuplicate.length ? [`⚠️ แถวซ้อนกับแถวเดิมที่ชื่อเขียนต่างกันเล็กน้อย ${nameWarn.nearDuplicate.length} รายการ — ระบบอาจหยิบแถวเก่า: ${nameWarn.nearDuplicate.slice(0, 5).join(' · ')}${nameWarn.nearDuplicate.length > 5 ? ' ...' : ''}`] : []),
           ...(dupInFile.length ? [`⚠️ ในไฟล์มีแถวซ้ำกันเอง ${dupInFile.length} แถว — ใช้แถวแรก`] : []),
           ...(ambiguousRows.length ? [`⚠️ ข้าม ${ambiguousRows.length} แถว: ในระบบมีราคาเงื่อนไขเหมือนกันหลายรายการ แยกไม่ออกว่าจะอัปเดตตัวไหน — แก้ในหน้า Master โดยตรง (${ambiguousRows.slice(0, 3).join(', ')}${ambiguousRows.length > 3 ? ' ...' : ''})`] : []),
+          ...(cappedRows.length ? [`ℹ️ ราคาใหม่ ${cappedRows.length} แถวมีราคาเดิมที่ตั้งวันมีผลล่วงหน้าไว้แล้ว — ตั้งให้ใช้ถึงวันก่อนราคาเดิมเริ่ม กันราคาซ้อนกัน หลังวันนั้นระบบใช้ราคาที่ตั้งล่วงหน้า (${cappedRows.slice(0, 3).join(', ')}${cappedRows.length > 3 ? ' ...' : ''})`] : []),
+          ...(blockedByFuture.length ? [`⚠️ ข้าม ${blockedByFuture.length} แถว: มีราคาตั้งล่วงหน้าเริ่มก่อนหรือพร้อมวันเริ่มของแถวใหม่ — แก้ในหน้า Master โดยตรง (${blockedByFuture.slice(0, 3).join(', ')}${blockedByFuture.length > 3 ? ' ...' : ''})`] : []),
           ...(expiredCount ? [`ℹ️ ไม่นับราคาที่หมดอายุ/ปิดใช้แล้ว ${expiredCount} รายการ — คงไว้เป็นประวัติ`] : []),
           ...(missing.length ? [`ℹ️ มีในระบบแต่ไม่มีในไฟล์ ${missing.length} รายการ — คงไว้ตามเดิม (ไม่ลบ)`] : []),
         ],
@@ -2347,7 +2405,7 @@ async function startServer() {
       const now = new Date().toISOString();
       const newRows: RateMaster[] = created.map((c) => ({
         ...c.row, branchId, id: generateId('rate'), status: 'active',
-        effectiveFrom: c.row.effectiveFrom || '2020-01-01', effectiveTo: c.row.effectiveTo ?? null,
+        effectiveFrom: c.row.effectiveFrom || '2020-01-01', effectiveTo: c.capTo ?? c.row.effectiveTo ?? null,
         createdBy: 'import', createdAt: now,
       } as RateMaster));
       // ---- โหมดรอบ: เขียนลง rateOverrides ของรอบนั้น ไม่แตะราคา Master ----
@@ -2388,10 +2446,17 @@ async function startServer() {
           }
         };
         for (const u of updated) put(u.old.id, Number(u.row.price), u.newThreshold);
+        const lockedFutureIds: string[] = [];
         for (let i = 0; i < newRows.length; i++) {
           const src = created[i];
-          put(newRows[i].id, Number(src.row.price),
-            src.row.pieceThreshold == null || src.row.pieceThreshold === '' ? null : Number(src.row.pieceThreshold));
+          const thr = src.row.pieceThreshold == null || src.row.pieceThreshold === '' ? null : Number(src.row.pieceThreshold);
+          put(newRows[i].id, Number(src.row.price), thr);
+          // แถวล่วงหน้าที่เริ่มกลางรอบนี้: ล็อกราคาในไฟล์ให้ด้วย -> ทั้งรอบคิดราคาเดียวกัน
+          for (const f of (src.lockFuture || []) as RateMaster[]) {
+            if (!db.rateMasters.some((m) => m.id === f.id)) continue; // ถูกลบไประหว่างรอยืนยัน
+            put(f.id, Number(src.row.price), thr);
+            lockedFutureIds.push(f.id);
+          }
         }
         // ⭐ แถวที่ "ราคาเท่าเดิม" ก็ต้องเขียน override ด้วย (Codex P1)
         //   ไม่งั้นรอบนี้จะยัง "ลอยตาม Master" — วันหลังมีคนแก้ Master แล้วกด Recalculate
@@ -2416,6 +2481,7 @@ async function startServer() {
             ...ovHists.map((h) => h.rateMasterId),
             ...updated.map((u) => u.old.id),
             ...newRows.map((r) => r.id),
+            ...lockedFutureIds,
           ])],
         });
       }
