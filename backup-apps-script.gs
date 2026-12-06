@@ -39,16 +39,28 @@ function backupNow() {
   ]);
 }
 
-// ---------- ดึงข้อมูลจากแอป (retry เผื่อ Render กำลังหลับ/cold-start) ----------
+// ---------- ดึงข้อมูลจากแอป (retry เผื่อ server กำลัง restart) ----------
+// r46 (6 ธ.ค.69): /api/state ต้องล็อกอินแล้ว -> สคริปต์นี้แนบ token ของ agent จัสทราน (header x-agent-token)
+//   ห้ามเขียน token ลงโค้ด — เก็บใน Project Settings > Script Properties ชื่อ AGENT_TOKEN
+//   (server ยอมรับ token นี้เฉพาะ "อ่าน state" เท่านั้น แก้ข้อมูลไม่ได้)
 function fetchState_() {
+  const token = PropertiesService.getScriptProperties().getProperty('AGENT_TOKEN') || '';
+  if (!token) throw new Error('ยังไม่ได้ตั้ง Script Property ชื่อ AGENT_TOKEN — ดูขั้นตอนในรายงาน r46');
+  let last = '';
   for (let i = 0; i < 5; i++) {
     try {
-      const res = UrlFetchApp.fetch(API_URL, { muteHttpExceptions: true, followRedirects: true });
-      if (res.getResponseCode() === 200) return JSON.parse(res.getContentText());
-    } catch (e) { /* ลองใหม่ */ }
-    Utilities.sleep(15000); // รอ 15 วิ ให้ Render ตื่น
+      const res = UrlFetchApp.fetch(API_URL, { muteHttpExceptions: true, followRedirects: true, headers: { 'x-agent-token': token } });
+      const code = res.getResponseCode();
+      if (code === 200) return JSON.parse(res.getContentText());
+      if (code === 401) throw new Error('token ไม่ถูกต้อง (401) — ตรวจ Script Property AGENT_TOKEN');
+      last = 'HTTP ' + code;
+    } catch (e) {
+      if (String(e.message || e).indexOf('401') >= 0) throw e;   // token ผิด ลองซ้ำไปก็ไม่ผ่าน
+      last = String(e.message || e);
+    }
+    Utilities.sleep(15000); // รอ 15 วิ แล้วลองใหม่
   }
-  throw new Error('ดึงข้อมูลไม่สำเร็จ (server อาจหลับอยู่) — ลองใหม่รอบหน้า');
+  throw new Error('ดึงข้อมูลไม่สำเร็จ (' + last + ') — ลองใหม่รอบหน้า');
 }
 
 function getFolder_(name) {

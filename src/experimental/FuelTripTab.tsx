@@ -3,6 +3,7 @@
 // 2 ส่วน: (1) คำนวณค่าจ้าง 1 เที่ยว  (2) สรุปราคาน้ำมันย้อนหลังแต่ละสาขา
 // ============================================================================
 import { useState, useEffect, useRef, Fragment } from 'react';
+import { authFetch } from '../authFetch'; // r46: server บังคับ login ทุก /api -> ต้องแนบ token
 
 const API = (import.meta as any).env?.BASE_URL || '/';
 const api = (p: string) => `${API.replace(/\/$/, '')}${p}`;
@@ -55,7 +56,7 @@ function CalcSection() {
     const myReq = ++reqRef.current;
     setOilBusy(true); setOilErr(''); setOil(null);
     try {
-      const r = await fetch(api(`/api/experimental/oil-price?branch=${encodeURIComponent(br)}`));
+      const r = await authFetch(api(`/api/experimental/oil-price?branch=${encodeURIComponent(br)}`));
       const j = await r.json();
       if (myReq !== reqRef.current) return; // มี request ใหม่กว่าแล้ว -> ทิ้งผลเก่า
       if (j.diesel) { setOil({ price: j.diesel.price, location: j.diesel.location }); setForm((f) => ({ ...f, fuelPrice: j.diesel.price })); }
@@ -66,7 +67,7 @@ function CalcSection() {
   useEffect(() => { loadOil(branch); }, [branch]);
 
   const calc = async () => {
-    const r = await fetch(api('/api/experimental/fuel-trip/calculate'), {
+    const r = await authFetch(api('/api/experimental/fuel-trip/calculate'), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ input: { distanceMinKm: form.distanceMinKm, distanceMaxKm: form.distanceMaxKm, storeCount: form.storeCount, appliedFuelPrice: form.fuelPrice, actualBoxes: form.actualBoxes } }),
     });
@@ -246,7 +247,7 @@ function ReportSection() {
     setExpanded(key); setDetail(null); setDetailBusy(true);
     try {
       const q = `?cycleId=${encodeURIComponent(cycleId)}&plateNo=${encodeURIComponent(row.plateNo)}&branchId=${encodeURIComponent(row.branchId)}`;
-      const r = await fetch(api(`/api/experimental/fuel-report/plate-detail${q}`));
+      const r = await authFetch(api(`/api/experimental/fuel-report/plate-detail${q}`));
       const j = await r.json();
       setDetail({ key, items: j.items || [], policy: j.policy });
     } catch { setDetail({ key, items: [] }); } finally { setDetailBusy(false); }
@@ -256,7 +257,7 @@ function ReportSection() {
   useEffect(() => {
     (async () => {
       try {
-        const r = await fetch(api('/api/state'));
+        const r = await authFetch(api('/api/state'));
         const s = await r.json();
         const cs = (s.cycles || []) as any[];
         setCycles(cs.map((c) => ({ id: c.id, name: c.name, status: c.status })));
@@ -272,7 +273,7 @@ function ReportSection() {
     setLoading(true); setMsg('');
     try {
       const q = `?cycleId=${encodeURIComponent(cid)}${bid ? `&branchId=${encodeURIComponent(bid)}` : ''}`;
-      const r = await fetch(api(`/api/experimental/fuel-report${q}`));
+      const r = await authFetch(api(`/api/experimental/fuel-report${q}`));
       const j = await r.json();
       if (myReq !== reqRef.current) return; // มี request ใหม่กว่าแล้ว (สลับรอบ/สาขา) -> ทิ้งผลเก่า
       if (j.error) { setMsg('❌ ' + j.error); setRows([]); }
@@ -285,7 +286,7 @@ function ReportSection() {
   // ยิง compute-plate 1 คัน (ไม่แตะ UI msg/refresh) — ใช้ร่วมทั้งกดทีละคันและคำนวณทั้งหมด
   const computeOne = async (row: ReportRow): Promise<{ ok: boolean; computed?: number; error?: string }> => {
     try {
-      const r = await fetch(api('/api/experimental/fuel-report/compute-plate'), {
+      const r = await authFetch(api('/api/experimental/fuel-report/compute-plate'), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cycleId, plateNo: row.plateNo, branchId: row.branchId }),
       });
@@ -333,7 +334,7 @@ function ReportSection() {
       const detailByPlate: Record<string, any[]> = {};
       for (const r of rows) {
         const q = `?cycleId=${encodeURIComponent(cycleId)}&plateNo=${encodeURIComponent(r.plateNo)}&branchId=${encodeURIComponent(r.branchId)}`;
-        const resp = await fetch(api(`/api/experimental/fuel-report/plate-detail${q}`));
+        const resp = await authFetch(api(`/api/experimental/fuel-report/plate-detail${q}`));
         const j = await resp.json();
         // detail ล้มเหลว = ไฟล์จะขาดใบเงียบ -> หยุด export ทันที (กันรายงานไม่ครบ)
         if (!resp.ok || j.error) throw new Error(`${r.plateNo}: ${j.error || resp.status}`);
@@ -504,7 +505,7 @@ function PolicySection() {
 
   const load = async () => {
     try {
-      const r = await fetch(api('/api/experimental/fuel-policy'));
+      const r = await authFetch(api('/api/experimental/fuel-policy'));
       const j = await r.json();
       setPolicy(j.policy); setDefaults(j.defaults); setIsDefault(j.isDefault);
     } catch (e: any) { setMsg('❌ ' + e.message); }
@@ -515,7 +516,7 @@ function PolicySection() {
     if (!policy) return;
     setBusy(true); setMsg('');
     try {
-      const r = await fetch(api('/api/experimental/fuel-policy'), {
+      const r = await authFetch(api('/api/experimental/fuel-policy'), {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ policy }),
       });
       const j = await r.json();
@@ -570,20 +571,20 @@ function MountainSection() {
   const [msg, setMsg] = useState('');
 
   const load = async () => {
-    try { const r = await fetch(api('/api/experimental/mountain-routes')); setRoutes((await r.json()).routes || []); }
+    try { const r = await authFetch(api('/api/experimental/mountain-routes')); setRoutes((await r.json()).routes || []); }
     catch (e: any) { setMsg('❌ ' + e.message); }
   };
   // โหลดรายการปลายทางที่มีจริง (dropdown) — กันพิมพ์ผิด/ต้อง match เป๊ะ
   useEffect(() => {
     load();
-    fetch(api('/api/experimental/dest-options')).then((r) => r.json()).then((j) => setDestOpts(j.provinces || [])).catch(() => {});
+    authFetch(api('/api/experimental/dest-options')).then((r) => r.json()).then((j) => setDestOpts(j.provinces || [])).catch(() => {});
   }, []); // eslint-disable-line
   const districtsOf = (prov: string) => destOpts.find((p) => p.province === prov)?.districts || [];
 
   const add = async () => {
     setBusy(true); setMsg('');
     try {
-      const r = await fetch(api('/api/experimental/mountain-routes'), {
+      const r = await authFetch(api('/api/experimental/mountain-routes'), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ province: form.province, district: form.district, extraLiters: Number(form.extraLiters), note: form.note }),
       });
@@ -597,7 +598,7 @@ function MountainSection() {
     if (!window.confirm(`ลบเส้นทางขึ้นเขา "${label}"?`)) return;
     setBusy(true); setMsg('');
     try {
-      const r = await fetch(api(`/api/experimental/mountain-routes/${id}`), { method: 'DELETE' });
+      const r = await authFetch(api(`/api/experimental/mountain-routes/${id}`), { method: 'DELETE' });
       const j = await r.json();
       if (!j.success) setMsg('❌ ' + j.error); else { setMsg('✅ ลบแล้ว'); await load(); }
     } catch (e: any) { setMsg('❌ ' + e.message); } finally { setBusy(false); }
@@ -672,14 +673,14 @@ function HistorySection() {
     setBusy('preview'); setMsg('');
     try {
       const q = saveDate ? `?date=${toOrDate(saveDate)}` : '';
-      const r = await fetch(api(`/api/experimental/oil-price/branches${q}`));
+      const r = await authFetch(api(`/api/experimental/oil-price/branches${q}`));
       setPreview((await r.json()).branches || []);
     } finally { setBusy(''); }
   };
 
   // อ่านที่บันทึกถาวรแล้ว
   const loadSaved = async () => {
-    const r = await fetch(api('/api/experimental/oil-price/saved'));
+    const r = await authFetch(api('/api/experimental/oil-price/saved'));
     setSaved((await r.json()).records || []);
   };
   useEffect(() => { loadSaved(); }, []); // eslint-disable-line
@@ -688,7 +689,7 @@ function HistorySection() {
   const save = async () => {
     setBusy('save'); setMsg('');
     try {
-      const r = await fetch(api('/api/experimental/oil-price/save'), {
+      const r = await authFetch(api('/api/experimental/oil-price/save'), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ date: saveDate ? toOrDate(saveDate) : undefined }), // ไม่ส่ง provinces = ใช้ config สาขาจริง
       });

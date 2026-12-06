@@ -14,6 +14,8 @@ import { exportCycleToExcel, exportPerVehicleReport, downloadRateTemplate, downl
 import { summarizeByVehicle, isUnspecifiedName, normPlate, normDoc, makeCollectBackCheck } from './calc';
 import { confirmDelete, confirmAction, confirmPassword, notify, alertBox, reportBox, promptNote, promptBank } from './ui';
 import { fmtAccountNo, normDriver, checkAccountNo, type BankImportRow } from './bankAccounts'; // เลขบัญชีคนขับ (ใบปะ)
+// token เซสชัน (server ใช้ตัดสินสิทธิ์ + บังคับ login ทุก /api ตั้งแต่ r46) — เก็บแยกจากข้อมูลผู้ใช้
+import { TOKEN_KEY, getToken, authFetch, AUTH_EXPIRED_EVENT, signalAuthExpired } from './authFetch';
 
 // base path เมื่อรันใต้ subpath (เช่น /neosiam บน NAS) — vite ตั้ง import.meta.env.BASE_URL ให้ตอน build
 // root (Render) = '' ; NAS build (VITE_BASE_PATH=/neosiam/) = '/neosiam'
@@ -52,9 +54,6 @@ const EMPTY: DatabaseState = {
 
 
 type BranchAuth = { id: string; name: string; isHQ: boolean; canEditRates?: boolean; isSystemUser?: boolean };
-// token เซสชัน (server ใช้ตัดสินสิทธิ์ เช่น การแก้ราคา) — เก็บแยกจากข้อมูลผู้ใช้
-const TOKEN_KEY = 'branchToken';
-const getToken = () => { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; } };
 type Tab = 'calc' | 'jastran' | 'jastran-unknown' | 'rates' | 'rules' | 'vehicles' | 'fuel' | 'dashboard' | 'branches' | 'reports' | 'driverkpi' | 'costarea' | 'destfix' | 'activity' | 'fueltrip';
 type Toast = { type: 'success' | 'error' | 'warning'; message: string };
 
@@ -103,6 +102,8 @@ export default function App() {
         await new Promise((r) => setTimeout(r, attempt * 1500)); // 1.5s, 3s, 4.5s
         continue;
       }
+      // 401 = เซสชันตาย (ยกเว้นหน้า login ที่ 401 แปลว่ารหัสผิด) -> พากลับหน้า login
+      if (res.status === 401 && url !== '/api/branch-login') signalAuthExpired();
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'เกิดข้อผิดพลาด');
       return res.json();
     }
@@ -135,15 +136,17 @@ export default function App() {
       let data: (DatabaseState & { _tripsCycleId?: string }) | null = null;
       for (let attempt = 1; attempt <= 4; attempt++) {
         try {
-          // แนบ token (ถ้ามี) — server ส่งหมายเหตุพิมพ์มือให้เฉพาะคนที่ล็อกอินแล้ว (state เองไม่บังคับล็อกอิน)
-          const tk = getToken();
-          const res = await fetch(API_PREFIX + url, tk ? { headers: { Authorization: `Bearer ${tk}` } } : undefined);
+          // แนบ token — r46 state บังคับล็อกอิน (เดิมเปิดสาธารณะ ใครก็โหลดข้อมูลทั้งระบบได้)
+          const res = await authFetch(API_PREFIX + url);
           if ((res.status === 502 || res.status === 503) && attempt < 4) { await new Promise((r) => setTimeout(r, attempt * 1500)); continue; }
+          // 401 = token ตาย (เช่น server restart) -> ไม่ต้องลองซ้ำ; ตัวจัดการกลาง (AUTH_EXPIRED_EVENT) พากลับหน้า login
+          if (res.status === 401) signalAuthExpired();   // รวมกรณีมีข้อมูลผู้ใช้แต่ไม่มี token (authFetch ไม่ส่งสัญญาณให้)
+          if (res.status === 401) throw Object.assign(new Error('เซสชันหมดอายุ — กรุณาเข้าสู่ระบบใหม่'), { noRetry: true });
           if (!res.ok) throw new Error('โหลดไม่สำเร็จ');
           data = await res.json();
           break;
-        } catch (err) {
-          if (attempt < 4) { await new Promise((r) => setTimeout(r, attempt * 1500)); continue; }
+        } catch (err: any) {
+          if (attempt < 4 && !err?.noRetry) { await new Promise((r) => setTimeout(r, attempt * 1500)); continue; }
           throw err;
         }
       }
@@ -156,7 +159,8 @@ export default function App() {
         setSelectedCycleId(open ? open.id : data.cycles[data.cycles.length - 1].id);
       }
     } catch (e: any) {
-      showToast('error', `โหลดข้อมูลไม่ได้: ${e.message}`);
+      // 401 (noRetry) = เซสชันหมดอายุ -> ตัวจัดการกลางแจ้งเตือน+พากลับหน้า login เอง ไม่ต้องขึ้น error ซ้อน
+      if (!e?.noRetry) showToast('error', `โหลดข้อมูลไม่ได้: ${e.message}`);
     } finally {
       setLoading(false);
       setBooted(true);
@@ -168,6 +172,24 @@ export default function App() {
     fetch(API_PREFIX + '/api/config').then((r) => r.json()).then((c) => setAiEnabled(!!c.aiEnabled)).catch(() => setAiEnabled(false));
   }, []);
 
+  // 🔒 ตัวจัดการกลาง "เซสชันหมดอายุ" (r46): server บังคับ login ทุก /api แล้ว
+  //   คำขอไหนได้ 401 (api()/authFetch/เช็ค session) -> ล้างข้อมูลเข้าระบบแล้วกลับหน้า login ทันที
+  //   แจ้งเตือนครั้งเดียวแม้หลายคำขอ 401 พร้อมกัน (กัน toast ซ้อน)
+  const expiredRef = useRef(false);
+  useEffect(() => {
+    const onExpired = () => {
+      if (expiredRef.current) return;
+      expiredRef.current = true;
+      localStorage.removeItem('branchAuth');
+      try { localStorage.removeItem(TOKEN_KEY); } catch { /* ไม่เป็นไร */ }
+      setAuth(null); setWorkBranchId(''); setDb(EMPTY);
+      notify('warning', 'เซสชันหมดอายุ (ระบบเพิ่งอัปเดต/รีสตาร์ท) — กรุณาเข้าสู่ระบบใหม่');
+    };
+    window.addEventListener(AUTH_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
+  }, []);
+  useEffect(() => { if (auth) expiredRef.current = false; }, [auth]);   // ล็อกอินใหม่แล้ว -> รอบหน้าแจ้งได้อีก
+
   // ซิงก์สิทธิ์จาก server ทุกครั้งที่เปิดแอป — ค่าที่เก็บใน localStorage อาจล้าสมัย
   // (เช่น HQ ได้สิทธิ์ชั่วคราวเพราะยังไม่มีบัญชี admin หรือถูกถอนสิทธิ์ไปแล้ว)
   useEffect(() => {
@@ -176,13 +198,7 @@ export default function App() {
       .then(async (r) => {
         // เซสชันหมดอายุ/เซิร์ฟเวอร์ restart -> ล้างข้อมูลเข้าระบบแล้วกลับไปหน้า login
         // (ถ้าปล่อยค้างไว้ ผู้ใช้จะอยู่ในแอปพร้อม token ตาย แล้วบันทึกอะไรไม่ได้เลย — Codex P2)
-        if (r.status === 401) {
-          localStorage.removeItem('branchAuth');
-          try { localStorage.removeItem(TOKEN_KEY); } catch { /* ไม่เป็นไร */ }
-          setAuth(null); setWorkBranchId(''); setDb(EMPTY);
-          notify('warning', 'เซสชันหมดอายุ — กรุณาเข้าสู่ระบบใหม่');
-          return null;
-        }
+        if (r.status === 401) { signalAuthExpired(); return null; }   // ตัวจัดการกลางด้านล่างพากลับหน้า login
         return r.ok ? r.json() : null;
       })
       .then((sess) => {
@@ -200,7 +216,15 @@ export default function App() {
 
   // โหลดข้อมูลตามสาขาที่เลือก (HQ workBranchId='' = ทุกสาขา)
   useEffect(() => {
-    if (!auth) { fetch(API_PREFIX + '/api/state?tripsCycleId=current').then((r) => r.json()).then(setDb).finally(() => { setLoading(false); setBooted(true); }); return; }
+    // ยังไม่ล็อกอิน: โหลดแค่รายชื่อสาขาสำหรับ dropdown หน้า login (r46 — เดิมโหลด /api/state ทั้งก้อนโดยไม่ล็อกอิน)
+    if (!auth) {
+      fetch(API_PREFIX + '/api/login-branches')
+        .then((r) => (r.ok ? r.json() : []))
+        .then((branches) => setDb({ ...EMPTY, branches: Array.isArray(branches) ? branches : [] }))
+        .catch(() => setDb(EMPTY))
+        .finally(() => { setLoading(false); setBooted(true); });
+      return;
+    }
     fetchState();
   }, [auth, workBranchId]);
 
@@ -1528,7 +1552,7 @@ function ReviewBoard({ pending, setPending, onPreview, onSave, existingTrips = [
   const [docIndex, setDocIndex] = useState<{ documentNo: string; cycleId: string }[] | null>(null);
   useEffect(() => {
     let alive = true;
-    fetch(`${API_PREFIX}/api/doc-numbers${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ''}`)
+    authFetch(`${API_PREFIX}/api/doc-numbers${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ''}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((list) => { if (alive && Array.isArray(list)) setDocIndex(list); })
       .catch(() => { /* โหลดไม่ได้ -> fallback ใช้ existingTrips (งวดที่โหลด) + server 409 เป็นด่านสุดท้าย */ });

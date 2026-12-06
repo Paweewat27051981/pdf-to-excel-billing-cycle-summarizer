@@ -152,8 +152,7 @@ async function startServer() {
   // build marker: stripParen district match + แม่กลอง 7.5 (force fresh instance)
   // 📉 บีบอัด (gzip) ทุก response -> ลดแบนด์วิดท์ ~70% (ไฟล์ JS/CSS/JSON เล็กลงมาก)
   app.use(compression());
-  app.use(express.json({ limit: '50mb' }));
-  app.use(express.urlencoded({ limit: '50mb', extended: true }));
+  // express.json/urlencoded ย้ายไปไว้หลังด่าน login กลาง (ด้านล่าง) — r46
 
   // รองรับรันใต้ subpath (เช่น /neosiam หลัง reverse proxy บน NAS)
   // ตัด prefix ออกก่อนเข้า routes -> โค้ด routes ทั้งหมด + static ยังทำงานที่ root เหมือนเดิม
@@ -165,6 +164,71 @@ async function startServer() {
       next();
     });
   }
+
+  // ===================== SESSION (ตรวจสิทธิ์ฝั่ง server) =====================
+  // เก็บใน memory: restart แล้วหาย -> ผู้ใช้ล็อกอินใหม่ (ยอมรับได้ ปลอดภัยกว่าเก็บถาวร)
+  // ใช้ตัดสิน "ใครแก้ราคาได้" ไม่ให้ client โกหกได้ (เดิมไม่มี session เลย ใครยิง API ก็แก้ได้)
+  type Session = { branchId: string; name: string; isHQ: boolean; canEditRates: boolean; at: number };
+  const sessions = new Map<string, Session>();
+  const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 วัน
+  const newToken = () => `${Date.now().toString(36)}-${randomUUID()}`;
+  const getSession = (req: any): Session | null => {
+    const raw = String(req.headers['authorization'] || '');
+    const token = raw.startsWith('Bearer ') ? raw.slice(7).trim() : '';
+    if (!token) return null;
+    const s = sessions.get(token);
+    if (!s) return null;
+    if (Date.now() - s.at > SESSION_TTL_MS) { sessions.delete(token); return null; }
+    return s;
+  };
+
+  // ===================== 🔒 ด่าน login กลาง (r46, 6 ธ.ค.69) =====================
+  // เดิมด่านอยู่ราย endpoint แล้วหลายตัวลืมใส่: /api/state อ่านข้อมูลทั้งระบบได้ และ
+  // แก้/ลบ รถ น้ำมัน รายการหัก ใบกระจาย งวด ได้โดยไม่ล็อกอิน (พิสูจน์บน prod 6 ธ.ค.69)
+  // -> บังคับ session ที่ประตูเดียวก่อนทุก route; endpoint ใหม่ในอนาคตได้ด่านอัตโนมัติ (ลืมไม่ได้)
+  // ⚠️ ห้ามเรียก getDb() ในด่านนี้ — ทุกคำขอจะไปรอ Firebase (เคยค้างจน prod ล่ม ดู getdb-timeout-lock)
+  //    ตรวจแค่ token ใน memory; สิทธิ์ละเอียด (admin/HQ/บัญชีปิด) ยังอยู่ที่ด่านเดิมของแต่ละ endpoint
+  // ยกเว้นเฉพาะที่ "ต้อง" เปิด (จับคู่ method + path หลังตัด BASE_PATH แล้ว):
+  const PUBLIC_API: Record<string, Set<string>> = {
+    GET: new Set([
+      '/api/config',               // watchdog บน NAS เช็คทุก 5 นาที (curl ไม่มี token)
+      '/api/login-branches',       // dropdown หน้า login (id/ชื่อสาขาเท่านั้น)
+      '/api/jastran/pull-request', // agent จัสทราน — ตรวจ x-agent-token เองใน handler
+    ]),
+    POST: new Set([
+      '/api/branch-login',         // ล็อกอิน
+      '/api/jastran/trips',        // agent ส่งใบเข้า — ตรวจ x-agent-token เองใน handler (GET ตัวเดียวกัน = ของผู้ใช้ ต้องล็อกอิน)
+    ]),
+  };
+  const isPublicApi = (method: string, p: string) => {
+    const m = method === 'HEAD' ? 'GET' : method;
+    // express จับ route แบบไม่สนตัวพิมพ์ + ยอม / ท้าย -> ทำให้เหมือนกันก่อนเทียบ
+    const norm = p.toLowerCase().replace(/\/+$/, '');
+    if (PUBLIC_API[m]?.has(norm)) return true;
+    // รูปแนบ: <img src> ส่ง token ไม่ได้ — handler ด้านล่างจำกัดเฉพาะไฟล์รูประดับบนสุดอยู่แล้ว
+    return (m === 'GET') && norm.startsWith('/api/uploads/');
+  };
+  // สำรองข้อมูลรายวัน (Google Apps Script — backup-apps-script.gs) ดึง GET /api/state โดยไม่มี session
+  // -> ยอมให้ใช้ token เดียวกับ agent จัสทราน (header x-agent-token) "เฉพาะอ่าน state" เท่านั้น
+  //    ไม่ต้องตั้งค่าบน NAS เพิ่ม (token อ่านจากไฟล์/ENV เดิม) · เทียบแบบ timing-safe เหมือน handler ของ agent
+  const isAgentTokenOk = (req: any) => {
+    const got = String(req.headers['x-agent-token'] || '');
+    const expect = readAgentToken();
+    if (!got || !expect) return false;
+    const a = Buffer.from(got), b = Buffer.from(expect);
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
+  app.use('/api', (req, res, next) => {
+    const p = req.baseUrl + req.path;
+    if (isPublicApi(req.method, p)) return next();
+    if (getSession(req)) return next();
+    const m = req.method === 'HEAD' ? 'GET' : req.method;
+    if (m === 'GET' && p.toLowerCase().replace(/\/+$/, '') === '/api/state' && isAgentTokenOk(req)) return next();
+    return res.status(401).json({ error: 'กรุณาเข้าสู่ระบบใหม่ (เซสชันหมดอายุ)' });
+  });
+  // อ่าน body หลังผ่านด่านแล้ว — คำขอที่ไม่ล็อกอินไม่ต้องเสียแรงแปลง JSON ใหญ่ (สูงสุด 50MB) ก่อนโดนปฏิเสธ
+  app.use(express.json({ limit: '50mb' }));
+  app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
   // ===================== CONFIG =====================
   app.get('/api/config', (_req, res) => {
@@ -222,22 +286,6 @@ async function startServer() {
     }
   });
 
-  // ===================== SESSION (ตรวจสิทธิ์ฝั่ง server) =====================
-  // เก็บใน memory: restart แล้วหาย -> ผู้ใช้ล็อกอินใหม่ (ยอมรับได้ ปลอดภัยกว่าเก็บถาวร)
-  // ใช้ตัดสิน "ใครแก้ราคาได้" ไม่ให้ client โกหกได้ (เดิมไม่มี session เลย ใครยิง API ก็แก้ได้)
-  type Session = { branchId: string; name: string; isHQ: boolean; canEditRates: boolean; at: number };
-  const sessions = new Map<string, Session>();
-  const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 วัน
-  const newToken = () => `${Date.now().toString(36)}-${randomUUID()}`;
-  const getSession = (req: any): Session | null => {
-    const raw = String(req.headers['authorization'] || '');
-    const token = raw.startsWith('Bearer ') ? raw.slice(7).trim() : '';
-    if (!token) return null;
-    const s = sessions.get(token);
-    if (!s) return null;
-    if (Date.now() - s.at > SESSION_TTL_MS) { sessions.delete(token); return null; }
-    return s;
-  };
   // ด่านสิทธิ์ "แก้ราคา" — ใช้กับทุก endpoint ที่แตะ Master ราคา/ราคาเฉพาะรอบ/นำเข้า Excel
   // อ่านสิทธิ์จาก DB ปัจจุบันทุกครั้ง (ไม่เชื่อค่าที่ติดมากับ token ตอน login):
   // ถอนสิทธิ์/ปิดบัญชีแล้วต้องมีผลทันที ไม่ต้องรอ token หมดอายุ (Codex P2)
@@ -925,6 +973,20 @@ async function startServer() {
     }
   });
 
+  // ===================== รายชื่อสาขาสำหรับหน้า login (เปิดสาธารณะ — r46) =====================
+  // แทนการโหลด /api/state ทั้งก้อนตอนยังไม่ล็อกอิน: ส่งเฉพาะที่ dropdown ต้องใช้ ไม่มีรหัสผ่าน/สิทธิ์/พื้นที่
+  app.get('/api/login-branches', async (_req, res) => {
+    try {
+      const db = (await peekCacheAsync()) || await getDb();
+      res.set('Cache-Control', 'no-store');
+      res.json(db.branches
+        .filter((b) => b.status === 'active')
+        .map((b) => ({ id: b.id, name: b.name, status: b.status })));
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   // ===================== BRANCH LOGIN =====================
   // ตรวจรหัสผ่านสาขา -> คืนข้อมูลสาขา (ไม่คืน password)
   app.post('/api/branch-login', async (req, res) => {
@@ -1107,7 +1169,7 @@ async function startServer() {
         destinationOverrides: inBranch(db.destinationOverrides),
         moneyCategories: inBranch(db.moneyCategories),
         tripDistances: inBranch(db.tripDistances || []),
-        // หมายเหตุพิมพ์มือ = ข้อความอิสระ + ชื่อคน -> ส่งให้เฉพาะคนที่ล็อกอินแล้ว (endpoint นี้ไม่มีด่านสิทธิ์) (Codex P2)
+        // หมายเหตุพิมพ์มือ = ข้อความอิสระ + ชื่อคน -> ส่งให้เฉพาะคนที่ล็อกอินแล้ว (ด่านกลางบังคับ login ตั้งแต่ r46 แต่ยังกรองตามสาขาต่อ) (Codex P2)
         //   สาขาปกติได้เฉพาะของสาขาตัวเอง (ไม่เชื่อ branchId จาก query) · admin/HQ ได้ตามสาขาที่ขอ
         tripNotes: (() => {
           const sess = getSession(req);
