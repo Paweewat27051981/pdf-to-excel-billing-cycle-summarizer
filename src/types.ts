@@ -45,6 +45,9 @@ export interface Branch {
   collectBackHalfPiece?: boolean;
   // แยกตารางในรายงานสรุปรวมต่อทะเบียน (รูปแบบเดียวกับ serviceAreaText) เช่น "แม่ฮ่องสอน" หรือ "ตาก: แม่สอด" — ว่าง = ไม่แยก
   splitZoneText?: string;
+  // รหัสสาขาต้นทางในเลขใบจัสทราน (2 หลักหลัง JB) ที่สาขานี้คิดเงินได้ เช่น "16" หรือ "02, 03"
+  // ใบรหัสอื่นบันทึกไม่ได้ + ไม่โผล่ในรายการดึงจัสทรานของสาขานี้ — ว่าง = ไม่ตรวจ (ดู src/docOrigin.ts)
+  jastranCodes?: string;
   status: RecordStatus;
 }
 

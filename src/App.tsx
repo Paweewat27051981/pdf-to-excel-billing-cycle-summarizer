@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import FuelTripTab from './experimental/FuelTripTab'; // [ทดลอง] แยก 100%
 import { parseServiceAreas, inServiceArea, suspectDupReceipts } from './serviceArea'; // พื้นที่ให้บริการสาขา (แชร์ backend)
+import { originBlockMessage, parseOriginCodes, invalidOriginInput } from './docOrigin'; // JB+2 หลัก = สาขาต้นทาง (แชร์ backend)
 import {
   DatabaseState, BillingCycle, Branch, Vehicle, RateMaster, RateOverride, ReceiverGroup, ReceiverGroupAlias,
   ProductConversionRule, TripDocument, TripReceipt, FuelEntry, DeductionEntry, ExtractedTripDocument, MoneyCategory, ManualBoxSender, DestinationOverride, TripNote, BankAccount,
@@ -446,7 +447,8 @@ function BranchesTab({ db, api, reload, showToast }: any) {
   const [areaEdit, setAreaEdit] = useState<string | null>(null);
   const [areaText, setAreaText] = useState('');
   const [splitText, setSplitText] = useState('');
-  const openArea = (b: Branch) => { setAreaEdit(b.id); setAreaText(b.serviceAreaText || ''); setSplitText(b.splitZoneText || ''); };
+  const [codeText, setCodeText] = useState('');
+  const openArea = (b: Branch) => { setAreaEdit(b.id); setAreaText(b.serviceAreaText || ''); setSplitText(b.splitZoneText || ''); setCodeText(b.jastranCodes || ''); };
   const autoArea = (b: Branch) => {
     const provMap = new Map<string, Set<string>>();
     for (const r of (db.rateMasters as RateMaster[]).filter((x) => x.branchId === b.id && x.status === 'active')) {
@@ -458,7 +460,16 @@ function BranchesTab({ db, api, reload, showToast }: any) {
     setAreaText([...provMap.entries()].map(([p, ds]) => ds.size ? `${p}: ${[...ds].join(', ')}` : p).join('\n'));
   };
   const saveArea = async (b: Branch) => {
-    await api(`/api/branches/${b.id}`, 'PUT', { serviceAreaText: areaText, splitZoneText: splitText.trim() });
+    // รหัสสาขาต้นทาง: เก็บแบบจัดรูปแล้ว ("16" / "02, 03") — พิมพ์ JB16 หรือ 3 ก็ได้
+    const badCodes = invalidOriginInput(codeText);
+    if (badCodes.length) return showToast('warning', `รหัสสาขาต้นทางต้องเป็นเลข 2 หลัก เช่น 16 (พบ ${badCodes.join(', ')})`);
+    const codes = parseOriginCodes(codeText);
+    // รหัสเดียวกันห้ามอยู่ 2 สาขา — ไม่งั้นสองสาขาบันทึกใบเดียวกันได้ทั้งคู่ (ด่านซ้ำข้ามสาขายังกันจ่ายซ้ำ แต่ใบโผล่ผิดที่)
+    const clash = (db.branches as Branch[]).filter((x) => x.id !== b.id && parseOriginCodes(x.jastranCodes).some((c) => codes.includes(c)));
+    if (clash.length) {
+      return showToast('warning', `รหัส ${codes.filter((c) => clash.some((x) => parseOriginCodes(x.jastranCodes).includes(c))).map((c) => 'JB' + c).join(', ')} ถูกตั้งไว้ที่สาขา ${clash.map((x) => x.name).join(', ')} แล้ว — เอาออกจากสาขานั้นก่อน`);
+    }
+    await api(`/api/branches/${b.id}`, 'PUT', { serviceAreaText: areaText, splitZoneText: splitText.trim(), jastranCodes: codes.join(', ') });
     showToast('success', `บันทึกพื้นที่สาขา ${b.name} แล้ว`); setAreaEdit(null); reload();
   };
   // สลับโหมด "เก็บสินค้าคืน = ครึ่งราคาชิ้นปกติ" (เช่น นครสวรรค์)
@@ -546,7 +557,7 @@ function BranchesTab({ db, api, reload, showToast }: any) {
             {(db.branches as Branch[]).map((b) => (
               <Fragment key={b.id}>
               <tr className="border-t border-natural-border">
-                <td className="px-4 py-2 font-semibold text-brand-navy">{b.name} {b.isHQ && <span className="text-[10px] bg-emerald-600 text-white rounded-full px-1.5 py-0.5 ml-1">HQ</span>}{b.canEditRates && <span className="text-[10px] bg-emerald-600 text-white rounded-full px-1.5 py-0.5 ml-1" title="บัญชีผู้ดูแลราคา — แก้/นำเข้าราคาได้เพียงผู้เดียว">ADMIN</span>}{!b.isHQ && (b.serviceAreaText || '').trim() && <span className="text-[10px] bg-brand-navy text-white rounded-full px-1.5 py-0.5 ml-1" title={b.serviceAreaText}>📍 ตั้งพื้นที่แล้ว</span>}{!b.isHQ && b.collectBackHalfPiece && <span className="text-[10px] bg-amber-500 text-white rounded-full px-1.5 py-0.5 ml-1" title="เก็บสินค้าคืน คิดครึ่งราคาชิ้นปกติอัตโนมัติ">♻ เก็บคืน½</span>}</td>
+                <td className="px-4 py-2 font-semibold text-brand-navy">{b.name} {b.isHQ && <span className="text-[10px] bg-emerald-600 text-white rounded-full px-1.5 py-0.5 ml-1">HQ</span>}{b.canEditRates && <span className="text-[10px] bg-emerald-600 text-white rounded-full px-1.5 py-0.5 ml-1" title="บัญชีผู้ดูแลราคา — แก้/นำเข้าราคาได้เพียงผู้เดียว">ADMIN</span>}{!b.isHQ && (b.serviceAreaText || '').trim() && <span className="text-[10px] bg-brand-navy text-white rounded-full px-1.5 py-0.5 ml-1" title={b.serviceAreaText}>📍 ตั้งพื้นที่แล้ว</span>}{!b.isHQ && b.collectBackHalfPiece && <span className="text-[10px] bg-amber-500 text-white rounded-full px-1.5 py-0.5 ml-1" title="เก็บสินค้าคืน คิดครึ่งราคาชิ้นปกติอัตโนมัติ">♻ เก็บคืน½</span>}{!b.isHQ && parseOriginCodes(b.jastranCodes).length > 0 && <span className="text-[10px] bg-sky-700 text-white rounded-full px-1.5 py-0.5 ml-1" title="รับเฉพาะใบกระจายที่เลขขึ้นต้นด้วยรหัสนี้">🏷 {parseOriginCodes(b.jastranCodes).map((c) => 'JB' + c).join(', ')}</span>}</td>
                 <td className="px-4 py-2 text-natural-muted">{db.vehicles.filter((v: Vehicle) => v.branchId === b.id).length}</td>
                 <td className="px-4 py-2 text-natural-muted">{db.rateMasters.filter((r: RateMaster) => r.branchId === b.id).length}</td>
                 <td className="px-4 py-2 text-natural-muted">{countMaster(b.id)}</td>
@@ -566,6 +577,10 @@ function BranchesTab({ db, api, reload, showToast }: any) {
                   <div className="text-xs font-semibold text-brand-navy mt-3 mb-1">📑 แยกตารางในรายงานสรุปรวมต่อทะเบียน (Excel)</div>
                   <p className="text-[11px] text-natural-muted mb-2">เที่ยวที่มีจุดส่งในพื้นที่นี้จะแยกเป็นตารางที่ 2 พร้อมหมายเหตุท้ายแถว · บรรทัดละ 1 พื้นที่ เช่น <b>แม่ฮ่องสอน</b> หรือ <b>ตาก: แม่สอด</b> · เว้นว่าง = ไม่แยก</p>
                   <textarea aria-label="พื้นที่แยกตาราง" value={splitText} onChange={(e) => setSplitText(e.target.value)} rows={2} placeholder={'แม่ฮ่องสอน'} className="w-full border border-natural-border rounded-lg px-2 py-1.5 text-sm font-mono" />
+                  <div className="text-xs font-semibold text-brand-navy mt-3 mb-1">🏷 รหัสสาขาต้นทางในเลขใบจัสทราน (2 หลักหลัง JB)</div>
+                  <p className="text-[11px] text-natural-muted mb-2">สาขานี้คิดเงินได้เฉพาะใบที่เลขขึ้นต้นด้วยรหัสนี้ เช่น <b>16</b> = ใบ JB16… · หลายรหัสคั่นด้วยจุลภาค · ใบรหัสอื่นจะไม่โผล่ในหน้าดึงจัสทรานของสาขานี้และบันทึกไม่ได้ · เว้นว่าง = ไม่ตรวจ</p>
+                  <input aria-label="รหัสสาขาต้นทาง" value={codeText} onChange={(e) => setCodeText(e.target.value)} placeholder="เช่น 16" className="w-40 border border-natural-border rounded-lg px-2 py-1.5 text-sm font-mono" />
+                  <span className="text-[11px] text-natural-muted ml-2">{parseOriginCodes(codeText).length ? `= รับเฉพาะ ${parseOriginCodes(codeText).map((c) => 'JB' + c).join(', ')}` : 'ไม่ตรวจ'}</span>
                   <div className="flex gap-2 mt-2">
                     <button type="button" onClick={() => autoArea(b)} className="text-xs border border-emerald-500 text-emerald-700 rounded-lg px-3 py-1.5 font-semibold">⚡ สร้างจากราคาที่มี ({db.rateMasters.filter((r: RateMaster) => r.branchId === b.id).length})</button>
                     <button type="button" onClick={() => saveArea(b)} className="text-xs bg-brand-red text-white rounded-lg px-4 py-1.5 font-bold">บันทึก</button>
@@ -876,7 +891,7 @@ function CalcTab({ db, cycle, cycleTrips, api, aiEnabled, branchId, reload, goto
       </div>
 
       {/* review */}
-      {pending && <ReviewBoard pending={pending} rateMasters={db.rateMasters} setPending={setPending} onPreview={preview} onSave={save} locked={cycle.status === 'closed'} existingTrips={db.tripDocuments} cycles={db.cycles} cycleId={cycle.id} branchId={branchId} serviceAreaText={(db.branches as Branch[]).find((b) => b.id === branchId)?.serviceAreaText || ''} branchLabel={(db.branches as Branch[]).find((b) => b.id === branchId)?.name || ''} collectBackHalfPiece={!!(db.branches as Branch[]).find((b) => b.id === branchId)?.collectBackHalfPiece} rateGroup={(db.vehicles as Vehicle[]).find((v) => v.branchId === branchId && v.status === 'active' && normPlate(v.plateNo) === normPlate(pending?.extracted?.plateNo || ''))?.rateGroup || ''} />}
+      {pending && <ReviewBoard pending={pending} rateMasters={db.rateMasters} branches={db.branches} setPending={setPending} onPreview={preview} onSave={save} locked={cycle.status === 'closed'} existingTrips={db.tripDocuments} cycles={db.cycles} cycleId={cycle.id} branchId={branchId} serviceAreaText={(db.branches as Branch[]).find((b) => b.id === branchId)?.serviceAreaText || ''} branchLabel={(db.branches as Branch[]).find((b) => b.id === branchId)?.name || ''} collectBackHalfPiece={!!(db.branches as Branch[]).find((b) => b.id === branchId)?.collectBackHalfPiece} rateGroup={(db.vehicles as Vehicle[]).find((v) => v.branchId === branchId && v.status === 'active' && normPlate(v.plateNo) === normPlate(pending?.extracted?.plateNo || ''))?.rateGroup || ''} />}
 
       {/* filter + search */}
       <div className="flex flex-wrap items-center gap-2">
@@ -1382,7 +1397,7 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
                             {unknownPlate
                               // กดเปิดดูรายละเอียดในใบได้ (จุดส่ง/สินค้า/ยอด) แต่บันทึกไม่ได้
                               // — ปุ่มบันทึกถูกปิดที่ ReviewBoard (readOnly) ไม่ใช่ที่นี่
-                              ? <button onClick={() => useDoc(d)} title="เปิดดูรายละเอียดในใบ (บันทึกไม่ได้ — รถไม่มีใน Master)"
+                              ? <button onClick={() => useDoc(d)} title="เปิดดูรายละเอียดในใบ (บันทึกไม่ได้ — ระบบแยกสาขาของใบนี้ไม่ได้)"
                                   className="border border-natural-border text-natural-muted hover:text-brand-navy hover:border-brand-navy rounded-lg px-3 py-1 text-[11px] font-semibold whitespace-nowrap">👁 ดูอย่างเดียว</button>
                               : d._alreadySaved && d._drift
                               // 🔄 จัสทรานแก้ใบนี้ทีหลัง -> ให้กดตรวจเพื่ออัปเดต (แล้วกด "ทับใบเดิม")
@@ -1499,6 +1514,7 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
                 <b className="text-brand-navy">ทำไมใบมาอยู่ที่นี่ และแก้ยังไงให้ย้ายไปหน้าปกติ:</b>
                 <div>· <b>ทะเบียนไม่มีใน Master รถ</b> (หรือใบไม่มีทะเบียน) → เพิ่มรถที่เมนู "รถ &amp; คนขับ"</div>
                 <div>· <b>ทะเบียนซ้ำหลายสาขา</b> แล้วปลายทางไม่ตรงพื้นที่ของสาขาไหนเลย → ปิดรถของสาขาที่ไม่ได้ใช้แล้ว (เช่น รถย้ายสาขา) หรือเพิ่มราคาปลายทางนั้นให้สาขาที่วิ่งจริง</div>
+                <div>· <b>รหัสสาขาต้นทางในเลขใบ (JB + 2 หลัก) ไม่ตรงกับสาขาเจ้าของรถ</b> เช่น JB13 = งาน EKP ไม่ใช่สาขาในระบบ → ไม่คิดค่าเที่ยว ไม่ต้องทำอะไร · ถ้าเป็นงานสาขาเราจริง (เช่น JB16 ของรถที่ลงไว้แค่เชียงใหม่) ให้ลงรถคันนั้นในสาขาเจ้าของรหัสด้วย</div>
                 <div className="mt-1 text-amber-800"><b>หน้านี้เปิดดูรายละเอียดในใบได้ แต่บันทึกไม่ได้</b> — รถที่ไม่มีใน Master ถือว่าไม่เกี่ยวกับการคิดค่าเที่ยว ถ้าเป็นรถของเราให้เพิ่มก่อน แล้วใบจะย้ายไปหน้า "ดึงจากจัสทราน" ให้บันทึกได้ตามปกติ</div>
               </div>
             )}
@@ -1507,7 +1523,7 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
       </div>
 
       {/* review — ตัวเดียวกับหน้าคำนวณค่าเที่ยว (หน้าทะเบียนไม่รู้จักส่ง readOnly = ดูได้ บันทึกไม่ได้) */}
-      {pending && <ReviewBoard pending={pending} rateMasters={db.rateMasters} setPending={setPending} onPreview={preview} onSave={save} locked={cycle.status === 'closed'} existingTrips={db.tripDocuments} cycles={db.cycles} cycleId={cycle.id} branchId={branchId} delivery={pending.delivery} readOnly={unknownPlate} serviceAreaText={(db.branches as Branch[]).find((b) => b.id === branchId)?.serviceAreaText || ''} branchLabel={(db.branches as Branch[]).find((b) => b.id === branchId)?.name || ''} collectBackHalfPiece={!!(db.branches as Branch[]).find((b) => b.id === branchId)?.collectBackHalfPiece} rateGroup={(db.vehicles as Vehicle[]).find((v) => v.branchId === branchId && v.status === 'active' && normPlate(v.plateNo) === normPlate(pending?.extracted?.plateNo || ''))?.rateGroup || ''} />}
+      {pending && <ReviewBoard pending={pending} rateMasters={db.rateMasters} branches={db.branches} setPending={setPending} onPreview={preview} onSave={save} locked={cycle.status === 'closed'} existingTrips={db.tripDocuments} cycles={db.cycles} cycleId={cycle.id} branchId={branchId} delivery={pending.delivery} readOnly={unknownPlate} serviceAreaText={(db.branches as Branch[]).find((b) => b.id === branchId)?.serviceAreaText || ''} branchLabel={(db.branches as Branch[]).find((b) => b.id === branchId)?.name || ''} collectBackHalfPiece={!!(db.branches as Branch[]).find((b) => b.id === branchId)?.collectBackHalfPiece} rateGroup={(db.vehicles as Vehicle[]).find((v) => v.branchId === branchId && v.status === 'active' && normPlate(v.plateNo) === normPlate(pending?.extracted?.plateNo || ''))?.rateGroup || ''} />}
 
       {/* filter + search */}
       <div className="flex flex-wrap items-center gap-2">
@@ -1543,7 +1559,7 @@ const JAS_STATUS: Record<number, string> = {
   10: 'ตีกลับ', 11: 'คืนต้นทาง',
 };
 
-function ReviewBoard({ pending, setPending, onPreview, onSave, existingTrips = [], cycles = [], cycleId, serviceAreaText = '', branchLabel = '', branchId = '', delivery, rateMasters = [], collectBackHalfPiece = false, rateGroup = '', readOnly = false }: any) {
+function ReviewBoard({ pending, setPending, onPreview, onSave, existingTrips = [], cycles = [], cycleId, serviceAreaText = '', branchLabel = '', branchId = '', delivery, rateMasters = [], collectBackHalfPiece = false, rateGroup = '', readOnly = false, branches = [] }: any) {
   const ext: ExtractedTripDocument = pending.extracted;
   const prev: TripDocument = pending.preview;
   const needsBox = prev.receipts.some((r) => r.requiresManualBox && (r.manualBoxQty == null || r.manualBoxQty <= 0));
@@ -1619,6 +1635,9 @@ function ReviewBoard({ pending, setPending, onPreview, onSave, existingTrips = [
   dupSuspects.forEach((r: any) => dupRcpIdx.add(r._i));
 
   const blockReasons: string[] = [];
+  // 🏷 สาขาต้นทาง (JB+2 หลัก) ไม่ตรงสาขานี้ -> ห้ามคิดเงินที่นี่ (ด่านเดียวกับ server POST /api/trips)
+  const originMsg = originBlockMessage(docNo, (branches as Branch[]).find((b) => b.id === branchId), branches as Branch[]);
+  if (originMsg) blockReasons.push(originMsg);
   if (dupSuspects.length) {
     const where = [...new Set(dupSuspects.map((r: any) => `จ.${(r.provinceRaw || '?').trim()}`))].join(', ');
     blockReasons.push(`สงสัยบิลซ้ำจากจัสทราน ${dupSuspects.length} จุด (${where}) — สาขา${branchLabel ? ' ' + branchLabel : ''} ไม่มีราคาจังหวัดนี้ใน Master = วิ่งไม่ได้จริง ให้ลบจุดนั้นออกก่อน`);
@@ -1639,7 +1658,9 @@ function ReviewBoard({ pending, setPending, onPreview, onSave, existingTrips = [
   //    และถ้าผู้ใช้ "แก้ทะเบียน" ในหน้าตรวจให้เป็นรถที่รู้จัก noVehicle จะหายไปทันที
   //    -> บันทึกได้ ทั้งที่หน้าเขียนว่าบันทึกไม่ได้ = หน้าจอโกหก
   //    บล็อกด้วย readOnly จึงครอบคลุมทุกเส้นทาง ไม่ขึ้นกับข้อมูลในใบ
-  if (readOnly) blockReasons.push('ใบนี้เปิดจากหน้า "ทะเบียนไม่รู้จัก" — ดูได้อย่างเดียว บันทึกไม่ได้ (รถไม่มีใน Master = ไม่คิดค่าเที่ยว) ถ้าเป็นรถของเราให้เพิ่มที่เมนู "รถ & คนขับ" ก่อน แล้วใบจะย้ายไปหน้า "ดึงจากจัสทราน"');
+  // ใบที่มาหน้านี้เพราะรหัสต้นทางไม่ตรง (รถอยู่ใน Master แล้ว) -> ข้อความรหัสต้นทางบอกเหตุแล้ว ไม่ต้องบอกว่า "รถไม่มีใน Master" (ผิดความจริง)
+  //   ยังบล็อกอยู่เพราะ originMsg อยู่ใน blockReasons แล้ว
+  if (readOnly && !originMsg) blockReasons.push('ใบนี้เปิดจากหน้า "ทะเบียนไม่รู้จัก" — ดูได้อย่างเดียว บันทึกไม่ได้ (ระบบแยกไม่ได้ว่าเป็นของสาขาไหน: รถไม่มีใน Master หรือรหัสสาขาต้นทาง JB+2 หลักไม่ตรงสาขาเจ้าของรถ) ถ้าเป็นงานของเราให้ลงรถที่เมนู "รถ & คนขับ" ของสาขาเจ้าของรหัสก่อน แล้วใบจะย้ายไปหน้า "ดึงจากจัสทราน"');
   // isDup แก้ได้ด้วย "ทับใบเดิม" (แยกจาก block อื่นที่ต้องแก้ข้อมูล) — block อื่นยังต้องแก้ก่อน
   const hardBlockReasons = blockReasons.filter((r) => !r.startsWith('เลขใบกระจายซ้ำ'));
   const blocked = hardBlockReasons.length > 0;

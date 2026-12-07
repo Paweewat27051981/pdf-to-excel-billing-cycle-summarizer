@@ -32,6 +32,7 @@ import { computeTripDocument, normPlate, normDoc, round2, textContains, isDateIn
 import { bankAccountId, bankDigits, checkAccountNo, findVehicle, planBankImport } from './src/bankAccounts.js'; // เลขบัญชีคนขับ (ใบปะ)
 import { parseBankSheets } from './bank-import.js';
 import { suspectDupReceipts } from './src/serviceArea.js'; // จับบิลซ้ำจากจัสทราน (ใช้ตัวเดียวกับ frontend)
+import { originAllowed, originBlockMessage, parseOriginCodes, invalidOriginInput } from './src/docOrigin.js'; // JB+2 หลัก = สาขาต้นทาง (ใช้ตัวเดียวกับ frontend)
 import { parseDistributionExcel, parseRateExcel, parseFuelExcel } from './excel-import.js';
 import { registerExperimentalRoutes } from './experimental-routes.js'; // [ทดลอง] แยก 100%
 import { startOilPriceScheduler } from './src/experimental/oilPriceScheduler.js'; // [ทดลอง] auto 05:30 ไทย
@@ -755,25 +756,36 @@ async function startServer() {
       const ovA = (dbA.destinationOverrides || []).filter((o: any) => !scopeBranch || o.branchId === scopeBranch);
       // ต้องกรองเหมือน /trips ทุกโหมด ไม่งั้นตัวเลขบนปุ่มไม่ตรงกับรายการ
       const unknownOnlyA = String(req.query.unknownPlate || '') === '1';
+      // เจ้าของรถที่ "รับรหัสต้นทางของใบนี้ได้" (JB+2 หลัก — ดู src/docOrigin.ts)
+      // ไม่มีสาขาไหนตั้งรหัส = เท่ากับเจ้าของรถทั้งหมด (ทำงานเหมือนเดิม)
+      const okOwnersA = (d: any) => {
+        const owners = ownerOf.get(normPlate(String(d?.plateNo || '')));
+        if (!owners) return [] as string[];
+        return Array.from(owners).filter((b) => originAllowed(d?.documentNo, dbA.branches.find((x) => x.id === b), dbA.branches));
+      };
       // ต้องนิยามเหมือน /trips เป๊ะ ไม่งั้นตัวเลขบนปุ่มไม่ตรงกับรายการ
       const isUnknownPlateA = (d: any) => {
-        const owners = ownerOf.get(normPlate(String(d?.plateNo || '')));
-        if (!owners || owners.size === 0) return true;
-        if (owners.size === 1) return false;
-        return !Array.from(owners).some((b) => {
+        // ไม่มีเจ้าของ หรือมีแต่รหัสต้นทางไม่ตรงสาขาเจ้าของสักราย -> ชี้ขาดไม่ได้ (ดูได้อย่างเดียว)
+        const owners = okOwnersA(d);
+        if (owners.length === 0) return true;
+        if (owners.length === 1) return false;
+        return !owners.some((b) => {
           const chk = makeAreaCheck(dbA.rateMasters.filter((r) => r.branchId === b));
           const ov = (dbA.destinationOverrides || []).filter((o: any) => o.branchId === b);
           return chk(realProvinceOf(d, ov));
         });
       };
+      const scopeBrA = scopeBranch ? dbA.branches.find((b) => b.id === scopeBranch) : undefined;
       const visibleTo = (d: any) => {
         if (unknownOnlyA) return isUnknownPlateA(d);      // หน้า "ทะเบียนไม่รู้จัก" — ทุกสาขาเห็นเท่ากัน
         if (!scopeBranch) return !isUnknownPlateA(d);
-        const owners = ownerOf.get(normPlate(String(d?.plateNo || '')));
+        // ใบรหัสต้นทางของสาขาอื่น (เช่น JB16 ที่เชียงใหม่) -> ไม่แสดง แม้รถลงทะเบียนไว้ทั้ง 2 สาขา
+        if (!originAllowed(d?.documentNo, scopeBrA, dbA.branches)) return false;
+        const owners = new Set(okOwnersA(d));
         // ทะเบียนอยู่สาขาเดียว -> ชี้ขาดได้
-        if (owners && owners.size === 1) return owners.has(scopeBranch);
+        if (owners.size === 1) return owners.has(scopeBranch);
         // ทะเบียนอยู่หลายสาขา -> ชี้ขาดไม่ได้ ต้องเป็นหนึ่งในนั้น + ผ่านพื้นที่ด้วย
-        if (owners && owners.size > 1) {
+        if (owners.size > 1) {
           if (!owners.has(scopeBranch)) return false;
           // ใช้ปลายทาง "จริง" (ผ่านกฎแก้ปลายทางของสาขานี้) ไม่ใช่จังหวัดดิบในใบ
           return inAreaA(realProvinceOf(d, ovA));
@@ -870,12 +882,19 @@ async function startServer() {
       const unknownOnly = String(req.query.unknownPlate || '') === '1';
       // "ชี้ขาดสาขาไม่ได้" = ไม่รู้จักทะเบียน  หรือ  ทะเบียนอยู่หลายสาขาแต่ไม่มีสาขาไหนตรงพื้นที่
       // เคสหลัง (Codex ชี้): ถ้าไม่ดัก ใบจะหายจากทั้งหน้าปกติและหน้านี้ = ไม่ได้เงิน
-      const isUnknownPlate = (d: any) => {
+      // เจ้าของรถที่ "รับรหัสต้นทางของใบนี้ได้" (JB+2 หลัก) — ต้องตรงกับ /available เป๊ะ
+      const okOwners = (d: any) => {
         const owners = plateOwner.get(normPlate(String(d?.plateNo || '')));
-        if (!owners || owners.size === 0) return true;      // ไม่มีใน Master
-        if (owners.size === 1) return false;                // ชี้ขาดได้ -> ไปหน้าปกติ
+        if (!owners) return [] as string[];
+        return Array.from(owners).filter((b) => originAllowed(d?.documentNo, db.branches.find((x) => x.id === b), db.branches));
+      };
+      const isUnknownPlate = (d: any) => {
+        // ไม่มีใน Master หรือรหัสต้นทางไม่ตรงสาขาเจ้าของรถสักราย (เช่น JB13 งาน EKP) -> ชี้ขาดไม่ได้
+        const owners = okOwners(d);
+        if (owners.length === 0) return true;
+        if (owners.length === 1) return false;              // ชี้ขาดได้ -> ไปหน้าปกติ
         // หลายสาขา: ถ้ามีสาขาเจ้าของสักรายที่พื้นที่ตรง -> ชี้ขาดได้
-        return !Array.from(owners).some((b) => {
+        return !owners.some((b) => {
           const chk = makeAreaCheck(db.rateMasters.filter((r) => r.branchId === b));
           const ov = (db.destinationOverrides || []).filter((o) => o.branchId === b);
           return chk(realProvinceOf(d, ov));
@@ -884,16 +903,19 @@ async function startServer() {
 
       // กรองงวดที่ระดับใบ (documentDate) ไม่ใช่วันที่ของไฟล์ — ตรงกับตอนบันทึก
       const docs2 = cycQ ? docs.filter((d) => isDateInCycle(String(d?.documentDate || ''), cycQ)) : docs;
+      const scopeBr = branchId ? db.branches.find((b) => b.id === branchId) : undefined;
       const visible = unknownOnly
         ? docs2.filter(isUnknownPlate)
         : branchId
         ? docs2.filter((d) => {
-            const owners = plateOwner.get(normPlate(String(d.plateNo || '')));
+            // ใบรหัสต้นทางของสาขาอื่น -> ไม่แสดง (สาขาที่คิดเงิน = ตาม JB+2 หลัก ไม่ใช่ทะเบียนรถ)
+            if (!originAllowed(d?.documentNo, scopeBr, db.branches)) return false;
+            const owners = new Set(okOwners(d));
             // ทะเบียนอยู่สาขาเดียว -> ชี้ขาดได้
-            if (owners && owners.size === 1) return owners.has(branchId);
+            if (owners.size === 1) return owners.has(branchId);
             // ทะเบียนอยู่หลายสาขา -> ต้องเป็นหนึ่งในนั้น + พื้นที่ตรง
             // (ถ้าไม่มีสาขาไหนพื้นที่ตรงเลย ใบจะถูกจัดเป็น "ชี้ขาดไม่ได้" ไปหน้าทะเบียนไม่รู้จัก)
-            if (owners && owners.size > 1) {
+            if (owners.size > 1) {
               if (!owners.has(branchId)) return false;
               // ใช้ปลายทาง "จริง" (ผ่านกฎแก้ปลายทางของสาขานี้) ไม่ใช่จังหวัดดิบในใบ
               return inServiceArea(realProvinceOf(d, ovT));
@@ -1152,6 +1174,20 @@ async function startServer() {
           }
         }
         // สร้างสาขาใหม่: กันตั้งค่าสิทธิ์มาตั้งแต่แรก (ครอบคลุมโดย SECURITY_FIELDS ด้านบนแล้ว)
+      }
+      // 🏷 รหัสสาขาต้นทาง (JB+2 หลัก) — ตรวจฝั่ง server ด้วย ไม่พึ่งหน้าเว็บอย่างเดียว
+      //    ตัวเลขเกิน 2 หลัก = พิมพ์ผิด (เช่น "JB0826") -> ห้ามบันทึกเป็นค่าว่างเงียบๆ (ด่านจะปิดโดยไม่รู้ตัว)
+      //    รหัสเดียวกันห้ามอยู่ 2 สาขา -> ไม่งั้นสองสาขาเห็น/บันทึกใบเดียวกันได้
+      if (Object.prototype.hasOwnProperty.call(body, 'jastranCodes')) {
+        const bad = invalidOriginInput(body.jastranCodes);
+        if (bad.length) return res.status(400).json({ error: `รหัสสาขาต้นทางต้องเป็นเลข 2 หลัก เช่น 16 (พบ ${bad.join(', ')})` });
+        const codes = parseOriginCodes(body.jastranCodes);
+        const selfId = String(req.params?.id || '');
+        const clash = db.branches.filter((b) => b.id !== selfId && b.status !== 'inactive' && parseOriginCodes(b.jastranCodes).some((c) => codes.includes(c)));
+        if (clash.length) {
+          return res.status(409).json({ error: `รหัสนี้ถูกตั้งไว้ที่สาขา ${clash.map((b) => b.name).join(', ')} แล้ว — เอาออกจากสาขานั้นก่อน` });
+        }
+        body.jastranCodes = codes.join(', ');
       }
       next();
     } catch (err: any) {
@@ -2948,6 +2984,7 @@ async function startServer() {
       //    -> ตรวจย้อนกับไฟล์ต้นทางจากจัสทรานแทน ด่านนี้บายพาสจากฝั่ง client ไม่ได้
       //    ใบที่คีย์เอง/นำเข้าไฟล์ ไม่มีในไฟล์จัสทราน -> ไม่โดนด่านนี้ (ทำงานเหมือนเดิม)
       const srcDate = /^จัสทราน\s+(\d{4}-\d{2}-\d{2})$/.exec(String(fileName || ''))?.[1];
+      let srcDocNos: string[] = [];   // เลขใบตามไฟล์จัสทราน (ใช้ตรวจรหัสสาขาต้นทาง แม้ผู้ใช้แก้เลขใบในหน้าตรวจ)
       if (srcDate) {
         try {
           // ต้องอ่านรวมทุกแหล่ง — ใบจากจัสทรานเครื่องอื่นอยู่คนละไฟล์ ถ้าอ่านแค่แหล่งหลักจะหาไม่เจอ = ด่านหลุด
@@ -2963,12 +3000,36 @@ async function startServer() {
             if (!rcpKeys.size) return false;
             return (x?.receipts || []).some((r: any) => rcpKeys.has(String(r?.receiptNo || '').trim()));
           });
+          // เลขใบต้นทางสำหรับด่านรหัสสาขา: หาเลขใบตรงก่อน · ไม่เจอค่อยหาจาก "ใบรับ + ทะเบียนเดียวกัน"
+          //   ห้ามใช้ใบรับอย่างเดียว — ใบรับชุดเดียวกันอยู่ในใบลากยาวของสาขาอื่นได้ (เช่น B16... อยู่ใน JB08 หางลาก
+          //   ก่อนกระจายเป็น JB16) ถ้าไปจับใบลากยาวมา ใบที่ถูกต้องจะโดนบล็อกผิด
+          //   ถ้าแก้ทั้งเลขใบและทะเบียน -> ใช้ "ทุกใบที่มีใบรับร่วม" แล้วบล็อกถ้ามีใบไหนไม่ใช่ของสาขานี้
+          const shares = (x: any) => rcpKeys.size > 0 && (x?.receipts || []).some((r: any) => rcpKeys.has(String(r?.receiptNo || '').trim()));
+          const exact = (raw.docs || []).find((x: any) => String(x?.documentNo || '').trim() === no);
+          const samePlate = exact ? null : (raw.docs || []).find((x: any) => shares(x)
+            && normPlate(String(x?.plateNo || '')) === normPlate(String(extracted?.plateNo || '')));
+          const cands = exact ? [exact] : samePlate ? [samePlate] : (raw.docs || []).filter(shares);
+          srcDocNos = cands.map((x: any) => String(x?.documentNo || '').trim()).filter(Boolean);
           if (src && isNotDelivered(src)) {
             return res.status(400).json({
               error: `ใบ ${no} ยังไม่ส่งเสร็จสักจุด (0/${src._totalReceipts ?? '?'}) — ยังคิดค่าเที่ยวไม่ได้ ต้องรอส่งของเสร็จก่อน`,
             });
           }
         } catch { /* ไม่มีไฟล์/อ่านไม่ได้ -> ปล่อยผ่าน (ไม่บล็อกงานเพราะไฟล์หาย) */ }
+      }
+
+      // 🏷 สาขาต้นทาง: JB + 2 หลัก = สาขาที่กระจายสินค้า (กฎเจ้าของ 7 ธ.ค.69) — ใบรหัสอื่นห้ามคิดเงินที่สาขานี้
+      //    เช่น JB16 (เชียงราย) ห้ามบันทึกที่เชียงใหม่ แม้รถลงไว้ 2 สาขา · JB13 (งาน EKP) ไม่ใช่สาขาใดในระบบ
+      //    ตรวจทั้งเลขใบที่ส่งมาและเลขใบตามไฟล์จัสทราน (กันแก้เลขใบในหน้าตรวจเพื่อเลี่ยงด่าน)
+      //    สาขาที่ยังไม่ตั้งรหัส = ไม่ตรวจ (ทำงานแบบเดิม)
+      {
+        const myBranch = db.branches.find((b) => b.id === branchId);
+        let msg = originBlockMessage(trip.documentNo, myBranch, db.branches);
+        // ใบต้นทาง: ทุกใบที่จับคู่ได้ต้องเป็นของสาขานี้ — ปนใบสาขาอื่นแม้ใบเดียว = กำกวม -> บล็อก (เรื่องเงิน ปลอดภัยไว้ก่อน, Codex P1)
+        //   ใบปกติจับคู่ด้วยเลขใบตรง/ทะเบียนเดียวกันได้ 1 ใบเสมอ -> ไม่โดนผลข้างเคียง (เทสต์ A7: ใบรับซ้ำกับใบลากยาวยังบันทึกได้)
+        const badSrc = srcDocNos.find((n) => !originAllowed(n, myBranch, db.branches));
+        if (!msg && badSrc) msg = originBlockMessage(badSrc, myBranch, db.branches);
+        if (msg) return res.status(422).json({ error: `${msg} — บันทึกไม่ได้` });
       }
 
       // 🔁 กันบิลซ้ำจากจัสทราน — จุดที่สาขาไม่มีราคาจังหวัดนั้นเลยใน Master
