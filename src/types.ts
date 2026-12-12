@@ -48,6 +48,9 @@ export interface Branch {
   // รหัสสาขาต้นทางในเลขใบจัสทราน (2 หลักหลัง JB) ที่สาขานี้คิดเงินได้ เช่น "16" หรือ "02, 03"
   // ใบรหัสอื่นบันทึกไม่ได้ + ไม่โผล่ในรายการดึงจัสทรานของสาขานี้ — ว่าง = ไม่ตรวจ (ดู src/docOrigin.ts)
   jastranCodes?: string;
+  // ปรับใบที่บันทึกแล้วตามจัสทรานอัตโนมัติ เฉพาะใบลงวันที่ตั้งแต่วันนี้ (YYYY-MM-DD) — ว่าง = ปิด (แค่เตือน)
+  // มีวันเริ่มเพื่อไม่ให้ไปขยับยอดงวดเก่าที่จ่ายเงินแล้ว (ทุกรอบในระบบยังสถานะ "เปิด" จึงพึ่งการปิดรอบอย่างเดียวไม่ได้)
+  jastranSyncFrom?: string;
   status: RecordStatus;
 }
 
@@ -270,6 +273,13 @@ export interface TripReceipt {
 }
 
 // ใบกระจาย (1 คัน 1 เที่ยว)
+// บันทึกการปรับใบตามจัสทราน 1 ครั้ง
+export interface JastranSyncLog {
+  at: string; by: string;                 // เมื่อไร / โดยใคร ("อัตโนมัติ" หรือชื่อบัญชี)
+  fromQty: number; toQty: number;         // ยอดชิ้นทั้งใบ
+  fromAmount: number; toAmount: number;   // ค่าเที่ยว
+  note?: string;
+}
 export interface TripDocument {
   id: string;
   branchId: string;
@@ -302,6 +312,12 @@ export interface TripDocument {
   fileName: string;
   isVerified: boolean;
   createdAt: string;
+  syncLog?: JastranSyncLog[];        // ประวัติการปรับตามจัสทราน
+  syncPrev?: Omit<TripDocument, 'syncPrev' | 'syncLog'>; // ใบก่อนปรับครั้งล่าสุดทั้งใบ (ไว้ย้อนกลับ ยอดเดิมเป๊ะ)
+  // จัสทรานเป็นอย่างไร "ตอนบันทึก/ปรับล่าสุด" -> แยกได้ว่าที่ต่างกันเพราะจัสทรานแก้ หรือทีมแก้ในระบบเอง
+  //   no = เลขใบในจัสทราน (คนแก้เลขใบตอนตรวจได้) · sig = ลายเซ็นจำนวน ('' = ไม่รู้) · edited = ทีมบันทึกต่างจากจัสทราน
+  jastranSeen?: { no: string; sig: string; edited: boolean };
+  syncHold?: boolean;                // คนกดย้อนกลับ -> หยุดปรับใบนี้อัตโนมัติ รอคนตัดสินใจ
 }
 
 // ---------------------------------------------------------------------------

@@ -186,6 +186,7 @@ function withBranch<T extends object>(list: T[] | undefined, fallback: T[]): T[]
 function normalizeTrips(list: any[]): any[] {
   return (list ?? []).map((t) => ({
     ...t,
+    ...(t.syncPrev ? { syncPrev: normalizeTrips([t.syncPrev])[0] } : {}), // ใบก่อนปรับ (ไว้ย้อนกลับ) โดนตัด array ว่างเหมือนกัน
     warnings: t.warnings ?? [],
     breakdown: t.breakdown ?? { normal: t.tripAmount ?? 0, collect: 0, peat: 0 },
     receipts: (t.receipts ?? []).map((r: any) => ({
