@@ -496,13 +496,93 @@ async function startServer() {
       if ((j.receivedAt || '') > receivedAt) receivedAt = j.receivedAt || '';
       for (const d of (Array.isArray(j.docs) ? j.docs : [])) {
         const key = String(d?.documentNo || '').trim();
-        const tagged = { ...d, _source: j.source || '' };
+        // _receivedAt = เวลารับ "ไฟล์ที่ใบนี้มาจริง" (r50: ตรวจความสดรายใบ — วันเดียวมีหลายแหล่ง บางแหล่งค้างได้)
+        const tagged = { ...d, _source: j.source || '', _receivedAt: String(j.receivedAt || '') };
         const at = key ? seen.get(key) : undefined;
         if (at !== undefined) out[at] = tagged;      // เลขซ้ำข้ามแหล่ง -> เอาข้อมูลที่รับเข้ามาใหม่กว่า
         else { if (key) seen.set(key, out.length); out.push(tagged); }
       }
     }
     return { docs: out, receivedAt };
+  };
+
+  // 📅 r50: หาเลขใบในไฟล์จัสทราน "วันอื่น" (จัสทรานเปลี่ยนวันที่ใบ -> ใบย้ายไปอยู่ไฟล์วันใหม่)
+  //   ค้นเฉพาะ ±MOVE_WINDOW_DAYS วัน (agent ดึงย้อนหลัง 20 วัน — ไฟล์นอกช่วงนี้ไม่ถูกเขียนใหม่แล้ว)
+  //   ⚠️ เชื่อเฉพาะใบจากไฟล์ที่ "สดพอ" (ตรวจรายใบจาก _receivedAt ของไฟล์ที่ใบมาจริง):
+  //      (ก) รับมาไม่เก่ากว่าไฟล์วันที่เปิดดูเกิน MOVE_FRESH_MS = รอบดึงเดียวกัน  หรือ
+  //      (ข) ไฟล์ "หลุดช่วงดึงย้อนหลัง" แล้ว (รับครั้งสุดท้ายตอนวันนั้นเก่า ≥ MOVE_FROZEN_DAYS วัน)
+  //          = agent เลิกดึงวันนั้นตามปกติ ไม่ใช่ agent เสีย (ไม่งั้นใบย้ายไปวันก่อนหน้า
+  //          จะกลับเป็นกรอบแดงทันทีที่วันนั้นหลุดช่วง 20 วัน — รีวิว r50)
+  //      ไฟล์ค้างแบบอื่น (แหล่งเลิกส่ง/agent เสีย) อาจยังมีใบที่จัสทรานยกเลิกแล้ว -> ถ้าเชื่อ จะกลบคำเตือนจ่ายซ้ำของจริง
+  //   ใบที่จัสทรานยกเลิก (_docCancelled) ไม่นับว่าเจอ
+  //   อ่านไฟล์ผ่าน cache (ตาม mtime/size) — ใบยกเลิกจริงที่ค้างอยู่จะทำให้ค้นทุกครั้งที่เปิดวันนั้น (รีวิว r50)
+  const MOVE_WINDOW_DAYS = 20;
+  const MOVE_FRESH_MS = 90 * 60 * 1000;   // pull ทุกชั่วโมง -> เผื่อพลาด 1 รอบ
+  const MOVE_FROZEN_DAYS = 18;            // agent ดึงย้อนหลัง 20 วัน (PULL_DAYS ใน auto-pull.bat) เผื่อ 2 วัน
+  const JB_FILE_RE = /^jb-(\d{4}-\d{2}-\d{2})(?:__[a-z0-9_-]{1,20})?\.json$/;
+  const dayCache = new Map<string, { sig: string; docs: any[]; receivedAt: string }>();
+  const readDayCached = async (date: string, files: string[]) => {
+    const mine = files.filter((f) => JB_FILE_RE.exec(f)?.[1] === date).sort();
+    const sig = (await Promise.all(mine.map((f) => fs.promises.stat(path.join(JASTRAN_DIR, f))
+      .then((s) => `${f}:${s.mtimeMs}:${s.size}`).catch(() => `${f}:x`)))).join('|');
+    const hit = dayCache.get(date);
+    if (hit && hit.sig === sig) return hit;
+    const v = { sig, ...(await readDay(date)) };
+    dayCache.set(date, v);
+    if (dayCache.size > 80) dayCache.delete(dayCache.keys().next().value as string);   // ไม่ให้โตไม่สิ้นสุด
+    return v;
+  };
+  const docTrusted = (doc: any, fileDate: string, refMs: number) => {
+    const at = Date.parse(String(doc?._receivedAt || ''));
+    if (!Number.isFinite(at)) return false;
+    if (at >= refMs - MOVE_FRESH_MS) return true;
+    return at - Date.parse(`${fileDate}T00:00:00Z`) >= MOVE_FROZEN_DAYS * 86400000;
+  };
+  const findDocsOnOtherDays = async (date: string, docNos: string[], refAt: string) => {
+    const found = new Map<string, { day: string; documentDate: string; doc: any }>();
+    const want = new Set(docNos.filter(Boolean));
+    if (!want.size) return found;
+    const files = await fs.promises.readdir(JASTRAN_DIR).catch(() => [] as string[]);
+    const base = Date.parse(`${date}T00:00:00Z`);
+    const dates = [...new Set(files.map((f) => JB_FILE_RE.exec(f)?.[1]).filter(Boolean) as string[])]
+      .filter((d) => d !== date && Math.abs(Date.parse(`${d}T00:00:00Z`) - base) <= MOVE_WINDOW_DAYS * 86400000)
+      .sort((a, b) => Math.abs(Date.parse(`${a}T00:00:00Z`) - base) - Math.abs(Date.parse(`${b}T00:00:00Z`) - base));   // ใกล้สุดก่อน
+    // จุดอ้างอิงความสด = "รอบดึงล่าสุดของทั้งระบบ" (ไฟล์ jb-* ที่เขียนล่าสุด) ไม่ใช่แค่ไฟล์วันที่เปิดดู (Codex P1)
+    //   ไฟล์วันที่เปิดดูอาจค้างเอง -> ถ้าเทียบกับมัน ไฟล์อื่นที่ค้างพอ ๆ กันจะผ่านว่า "สด" แล้วกลบใบยกเลิกจริง
+    //   ไม่ใช้ "เวลาตอนนี้": agent ดึงแค่ 09:05-17:05 -> กลางคืนทุกใบย้ายวันจะกลับเป็นกรอบแดงทุกคืน
+    const mts = await Promise.all(files.filter((f) => JB_FILE_RE.test(f)).map((f) => fs.promises.stat(path.join(JASTRAN_DIR, f)).then((x) => x.mtimeMs).catch(() => 0)));
+    const latestPull = Math.max(0, ...mts);
+    const refMs = Math.max(Number.isFinite(Date.parse(refAt)) ? Date.parse(refAt) : 0, latestPull) || Date.now();
+    for (const d of dates) {
+      if (found.size === want.size) break;
+      const day = await readDayCached(d, files);
+      for (const doc of day.docs) {
+        const no = String(doc?.documentNo || '').trim();
+        if (!want.has(no) || found.has(no) || doc?._docCancelled === true || !docTrusted(doc, d, refMs)) continue;
+        found.set(no, { day: d, documentDate: isYmd(String(doc?.documentDate || '')) ? String(doc.documentDate) : d, doc });
+      }
+    }
+    return found;
+  };
+  // ใบที่บันทึกจาก "วันอื่น" แต่จัสทรานย้ายมาอยู่ไฟล์วันนี้ (วันต้นทางไม่มีใบนี้แล้ว)
+  //   ใช้ตอน agent ส่งไฟล์วันนี้ -> ปรับยอดตามจัสทราน/ค่าขนกลับ ยังตามใบที่ย้ายวันได้ (รีวิว r50)
+  //   ไม่งั้นใบย้ายวันหลุดการปรับอัตโนมัติถาวร: วันต้นทางหาใบไม่เจอ วันใหม่ไม่ใช่วันต้นทาง
+  const movedIntoDay = async (db: DatabaseState, date: string, dayDocs: any[]) => {
+    const live = (docs: any[]) => docs.filter((d) => d?._docCancelled !== true);
+    const here = new Set(live(dayDocs).map((d) => String(d?.documentNo || '').trim()).filter(Boolean));
+    const cand = db.tripDocuments.filter((t) => {
+      const no = t.jastranSeen?.no || (t.documentNo || '').trim();
+      const src = srcDatesOf(t)[0];
+      return !!no && here.has(no) && !!src && src !== date;
+    });
+    const ids = new Set<string>();
+    if (!cand.length) return ids;
+    const files = await fs.promises.readdir(JASTRAN_DIR).catch(() => [] as string[]);
+    for (const t of cand) {
+      const src = await readDayCached(srcDatesOf(t)[0], files);
+      if (!syncDocFor(live(src.docs), t)) ids.add(t.id);   // วันต้นทางยังมีใบนี้ = ไม่ได้ย้าย (ซ้ำ 2 วัน) ห้ามแตะ
+    }
+    return ids;
   };
 
   // "ยังไม่ส่งเสร็จสักจุด" = ห้ามคิดค่าเที่ยว (กฎเหล็ก)
@@ -712,7 +792,8 @@ async function startServer() {
         // ทำงานเมื่อมีหมายเหตุค่าขนกลับเข้ามา หรือมีรายการอัตโนมัติเดิมที่อาจต้องถอน (หมายเหตุถูกลบ/แก้)
         if (autoDocs.size || docs.some((d: any) => /ขนกลับ|เก็บ(ของ|สินค้า)?คืน/.test(String(d?.remark || '')))) {
           const dayMerged = (await readDay(date)).docs; // รวมทุกแหล่ง (ข้อมูลล่าสุด)
-          for (const t of db.tripDocuments.filter((x) => x.documentDate === date || String(x.fileName || '') === `จัสทราน ${date}`)) {
+          const movedIds = await movedIntoDay(db, date, dayMerged);   // r50: ใบที่จัสทรานย้ายวันมาอยู่วันนี้
+          for (const t of db.tripDocuments.filter((x) => x.documentDate === date || String(x.fileName || '') === `จัสทราน ${date}` || movedIds.has(x.id))) {
             const jd = jastranDocForTrip(dayMerged, t);
             if (!jd) continue;                                   // ใบไม่อยู่ในไฟล์วันนี้ = ไม่มีข้อมูลตัดสิน ไม่แตะ
             if (!jd.remark && !autoDocs.has((t.documentNo || '').trim())) continue;
@@ -726,9 +807,12 @@ async function startServer() {
       let synced = 0, syncHeld = 0;
       try {
         const dayDocs = (await readDay(date)).docs;
+        // r50: ใบที่จัสทรานย้ายวันมาอยู่วันนี้ ต้องตามปรับยอดได้ด้วย — หาก่อน getDb (มี await อ่านไฟล์)
+        //   แล้วค่อยอ่าน db ใหม่ จากนั้นไม่มี await จนกว่าจะเขียน (แพทเทิร์นเดียวกับ collectJastranSync)
+        const movedIds = await movedIntoDay(await getDb(), date, dayDocs);
         const db = await getDb();
         if (db.branches.some((b) => isYmd(b.jastranSyncFrom))) {
-          const mine = db.tripDocuments.filter((t) => inSyncScope(db, t) && srcDatesOf(t)[0] === date);
+          const mine = db.tripDocuments.filter((t) => inSyncScope(db, t) && (srcDatesOf(t)[0] === date || movedIds.has(t.id)));
           const perBranch = new Map<string, { checked: number; changing: number; ready: SyncEval[] }>();
           const all = { checked: 0, changing: 0 };
           for (const t of mine) {
@@ -1088,8 +1172,11 @@ async function startServer() {
       //      ทั้งคู่อยู่ในระบบ -> ใบรับ B0226098775 ถูกคิดเงิน 2 ครั้ง (฿2,300 x2)
       //    ⚠️ เตือนอย่างเดียว ไม่ลบให้ — บางใบย้ายไม่หมด ถ้าลบทั้งใบจุดที่เหลือจะหายไปด้วย
       //      (JB0226014470: 6/9 จุดย้ายแล้ว อีก 3 จุดยังไม่มีใครคิดเงิน)
+      // r50: ใบที่จัสทรานกด "ยกเลิก" (tb_joborder.status=3 -> _docCancelled) ยังติดมาในไฟล์ (agent แค่ติดป้าย)
+      //   เดิมนับว่า "ยังอยู่" -> ใบยกเลิกจริงไม่เคยขึ้นกรอบแดง (รีวิว r50) -> ไม่นับใบยกเลิกว่ามีอยู่
+      const liveDocs = (docs || []).filter((d: any) => d?._docCancelled !== true);
       const inFileNos = new Set(
-        (docs || []).map((d: any) => String(d?.documentNo || '').trim()).filter(Boolean)
+        liveDocs.map((d: any) => String(d?.documentNo || '').trim()).filter(Boolean)
       );
       // ⚠️ เทียบด้วย "เลขใบ" อย่างเดียวไม่พอ (Codex P2) — คนแก้เลขใบตอนตรวจได้
       //    ใบที่ถูกแก้เลขจะหาไม่เจอในไฟล์ แล้วโดนเตือนผิดว่า "ยกเลิก" ทั้งที่ยังอยู่
@@ -1097,13 +1184,13 @@ async function startServer() {
       //    จึงยืนยันซ้ำด้วย "เลขใบรับ" ซึ่งไม่ใช่ช่องที่คนแก้กันตามปกติ
       //    ถ้าใบรับสักใบยังอยู่ในไฟล์ = ใบนั้นยังมีอยู่จริง แค่เลขไม่ตรง -> ไม่เตือน
       const inFileRcp = new Set<string>();
-      (docs || []).forEach((d: any) =>
+      liveDocs.forEach((d: any) =>
         (d?.receipts || []).forEach((r: any) => {
           const rn = String(r?.receiptNo || '').trim();
           if (rn) inFileRcp.add(rn);
         })
       );
-      const cancelled = mineTrips
+      const lostTrips = mineTrips
         .filter((t) => {
           const dn = (t.documentNo || '').trim();
           if (!dn || inFileNos.has(dn)) return false;
@@ -1120,16 +1207,34 @@ async function startServer() {
             .filter(Boolean);
           if (rcps.some((rn: string) => inFileRcp.has(rn))) return false;
           return true;
-        })
-        .map((t) => ({
-          documentNo: (t.documentNo || '').trim(),
-          amount: t.tripAmount,
-          receipts: (t.receipts || []).length,
-        }));
+        });
+      // 📅 r50: แยก "จัสทรานแค่เปลี่ยนวันที่ใบ" ออกจาก "ยกเลิกจริง"
+      //   เคสจริง 14 ธ.ค.69 JB0326110500 (นครสวรรค์): ทีมแก้วันที่ใบในจัสทรานจาก 5 -> 4 ธ.ค.
+      //   ใบหายจากไฟล์วันที่ 5 -> เดิมขึ้นกรอบแดง "เสี่ยงจ่ายซ้ำ ให้ลบใบ" ทั้งที่ใบยังอยู่ครบ 4 จุด
+      //   ถ้าทีมลบตามคำเตือน 4 จุดนั้น (319 ชิ้น ฿2,986.79) จะไม่มีใครได้เงิน + คนทำงานตกใจ
+      //   -> หาเลขใบเดียวกันในไฟล์จัสทรานวันอื่น (ที่ดึงมารอบเดียวกัน) ถ้าเจอ = ย้ายวัน ไม่ใช่ยกเลิก
+      //   ใบที่ย้ายวันยังถูกตรวจ "จัสทรานแก้ทีหลัง" ต่อในหน้าวันใหม่ (เทียบด้วยเลขใบ) จึงไม่หลุดการตรวจ
+      const movedAway = lostTrips.length ? await findDocsOnOtherDays(date, lostTrips.map((t) => (t.documentNo || '').trim()), j.receivedAt || '') : new Map();
+      const cancelled: { documentNo: string; amount: number; receipts: number }[] = [];
+      const movedDate: { documentNo: string; amount: number; receipts: number; fromDate: string; toDate: string; crossCycle: boolean; changed: string }[] = [];
+      for (const t of lostTrips) {
+        const no = (t.documentNo || '').trim();
+        const row = { documentNo: no, amount: t.tripAmount, receipts: (t.receipts || []).length };
+        const hit = movedAway.get(no);
+        if (!hit) { cancelled.push(row); continue; }
+        // ย้ายข้ามงวด = ใบอยู่ผิดงวด ยอดไปตกงวดผิด -> ต้องให้คนตรวจ (แถบเหลือง ไม่ใช่แดง และไม่บอกให้ลบ)
+        const tc = db.cycles.find((c) => c.id === t.cycleId);
+        const crossCycle = !tc || !isDateInCycle(hit.documentDate, tc);
+        // เทียบจำนวนจุด/ชิ้นกับใบในวันใหม่ด้วย (รีวิว r50) — ย้ายวัน + แก้ของในใบพร้อมกัน ห้ามบอกว่า "ไม่ต้องทำอะไร"
+        //   (เช่นย้ายบางจุดไปใบอื่นที่บันทึกแล้ว = จ่ายซ้ำ) -> ส่งข้อความความต่างไปให้หน้าจอขึ้นสีเหลือง
+        const dr = driftOf(hit.doc);
+        const changed = dr ? `จุด ${dr.savedCount} -> ${dr.nowCount} · ชิ้น ${dr.savedQty} -> ${dr.nowQty}` : '';
+        movedDate.push({ ...row, fromDate: String(t.documentDate || date), toDate: hit.documentDate, crossCycle, changed });
+      }
 
       res.json({
         date, receivedAt: j.receivedAt || '', count: withFlag.length, total: docs.length,
-        docs: withFlag, cancelled,
+        docs: withFlag, cancelled, movedDate,
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -2460,12 +2565,22 @@ async function startServer() {
     const want = (d: DatabaseState) => d.tripDocuments.filter((t) => t.branchId === branchId && inSyncScope(d, t, from));
     const dates = [...new Set(want(db0).flatMap(srcDatesOf))];
     const days = new Map<string, any[]>();
-    for (const dt of dates) days.set(dt, (await readDay(dt)).docs);
+    const dayAt = new Map<string, string>();
+    for (const dt of dates) { const d = await readDay(dt); days.set(dt, d.docs); dayAt.set(dt, d.receivedAt); }
+    // r50: ใบที่หาไม่เจอในวันของตัวเอง -> อาจถูกจัสทรานย้ายวัน หาในวันอื่น (เกณฑ์เดียวกับหน้าดึงจัสทราน)
+    const findIn = (t: TripDocument) => { for (const dt of srcDatesOf(t)) { const jd = syncDocFor(days.get(dt) || [], t); if (jd) return jd; } return null; };
+    const lostBy = new Map<string, string[]>();   // วันต้นทาง -> เลขใบที่หาไม่เจอ
+    for (const t of want(db0)) {
+      const src = srcDatesOf(t)[0];
+      if (src && !findIn(t)) lostBy.set(src, [...(lostBy.get(src) || []), t.jastranSeen?.no || (t.documentNo || '').trim()]);
+    }
+    const movedDoc = new Map<string, any>();   // `${วันต้นทาง}|${เลขใบ}` -> ใบในวันใหม่
+    for (const [src, nos] of lostBy) for (const [no, h] of await findDocsOnOtherDays(src, nos, dayAt.get(src) || '')) movedDoc.set(`${src}|${no}`, h.doc);
     const db = await getDb();   // อ่านใหม่หลังเปิดไฟล์ครบ -> จากนี้ไม่มี await จนกว่าจะเขียน
     const items: SyncEval[] = []; let checked = 0, noSource = 0;
     for (const t of want(db)) {
-      let jd: any = null;
-      for (const dt of srcDatesOf(t)) { jd = syncDocFor(days.get(dt) || [], t); if (jd) break; }
+      const src0 = srcDatesOf(t)[0];   // ไม่มีวันต้นทาง = ไม่ได้ค้นวันอื่น (Codex P2)
+      const jd: any = findIn(t) || (src0 ? movedDoc.get(`${src0}|${t.jastranSeen?.no || (t.documentNo || '').trim()}`) : null) || null;
       if (!jd) { noSource++; continue; }
       checked++;
       const e = evalJastranSync(db, t, jd);

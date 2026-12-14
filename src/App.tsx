@@ -980,6 +980,8 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
   const [docs, setDocs] = useState<any[]>([]);
   // ใบที่บันทึกแล้วแต่หายจากไฟล์จัสทราน = จัสทรานยกเลิก/ย้ายงานออกหมด -> เสี่ยงจ่ายซ้ำ
   const [cancelled, setCancelled] = useState<{ documentNo: string; amount: number; receipts: number }[]>([]);
+  // r50: ใบที่บันทึกแล้วแต่จัสทรานแก้วันที่ใบ -> ไปอยู่วันอื่น (ไม่ใช่ยกเลิก ห้ามบอกให้ลบ)
+  const [movedDate, setMovedDate] = useState<{ documentNo: string; amount: number; receipts: number; fromDate: string; toDate: string; crossCycle: boolean; changed?: string }[]>([]);
   const [date, setDate] = useState('');
   const [loading, setLoading] = useState(false);
   const [pulling, setPulling] = useState(false);          // กำลังรอ agent ดึงข้อมูลใหม่จากจัสทราน
@@ -1006,7 +1008,7 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
     const req = ++reqRef.current;
     // ล้างใบที่กำลังตรวจค้างอยู่ด้วย — สลับงวด/โหมดแล้วใบเก่ายังโชว์
     // = เสี่ยงกดบันทึกเข้างวดผิด (ReviewBoard ผูกกับ cycle.id ตอน preview)
-    setDays([]); setDocs([]); setCancelled([]); setDate(''); dateRef.current = ''; setPending(null);
+    setDays([]); setDocs([]); setCancelled([]); setMovedDate([]); setDate(''); dateRef.current = ''; setPending(null);
     (async () => {
       if (!branchId) return;
       setLoading(true);
@@ -1028,16 +1030,17 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
   async function loadDate(d: string, req: number) {
     // ล้าง cancelled พร้อม docs (Codex P3) — ไม่งั้นระหว่างโหลดวันใหม่
     // แถบเตือน "ใบยกเลิก" ของวันเก่ายังค้างอยู่ = บอกให้ลบใบผิดวัน
-    setDate(d); dateRef.current = d; setDocs([]); setCancelled([]);
+    setDate(d); dateRef.current = d; setDocs([]); setCancelled([]); setMovedDate([]);
     try {
       // ส่ง branchId ด้วย — กฎ "เลขใบห้ามซ้ำ" เป็นต่อสาขา ถ้าไม่ส่งจะเช็คข้ามสาขาผิด
       const r = await api(`/api/jastran/trips?date=${d}&branchId=${encodeURIComponent(branchId)}${qs}`);
       if (req !== reqRef.current) return;
       setDocs(r.docs || []);
       setCancelled(r.cancelled || []);
+      setMovedDate(r.movedDate || []);   // r50: ใบที่จัสทรานแค่เปลี่ยนวันที่ (ไม่ใช่ยกเลิก)
     } catch (e: any) {
       if (req !== reqRef.current) return;
-      showToast('error', e.message); setDocs([]); setCancelled([]);
+      showToast('error', e.message); setDocs([]); setCancelled([]); setMovedDate([]);
     }
   }
 
@@ -1099,7 +1102,7 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
       // คงวันที่เลือกไว้ถ้ายังมีอยู่ ไม่งั้นเด้งไปวันล่าสุด
       const keep = list.some((x: any) => x.date === dateRef.current) ? dateRef.current : (list[0]?.date || '');
       if (keep) await loadDate(keep, req);
-      else { setDocs([]); setCancelled([]); setDate(''); dateRef.current = ''; }
+      else { setDocs([]); setCancelled([]); setMovedDate([]); setDate(''); dateRef.current = ''; }
     } catch (e: any) { if (req === reqRef.current) showToast('error', e.message); }
     finally { if (req === reqRef.current) setLoading(false); }
   };
@@ -1532,6 +1535,53 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
                 </div>
               </div>
             )}
+            {/* 📅 r50: ใบที่จัสทรานแค่ "เปลี่ยนวันที่ใบ" — ใบยังอยู่ครบ ไม่ใช่ยกเลิก
+                เดิมใบพวกนี้ขึ้นกรอบแดง "เสี่ยงจ่ายซ้ำ ให้ลบ" -> ทีมตกใจ และถ้าลบ จุดในใบจะไม่มีใครได้เงิน
+                (เคสจริง JB0326110500 14 ธ.ค.69: จัสทรานแก้วันที่ 5 -> 4 ธ.ค.)
+                งวดเดียวกัน = แจ้งเฉย ๆ สีเทาฟ้า · ข้ามงวด = สีเหลือง ให้คนตรวจ (ยอดไปตกงวดผิด) */}
+            {movedDate.length > 0 && (() => {
+              const thD = (s: string) => {
+                const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || '');
+                return m ? `${Number(m[3])} ${['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'][Number(m[2]) - 1]} ${Number(m[1]) + 543}` : (s || '—');
+              };
+              // เหลือง = ต้องตรวจ: ย้ายข้ามงวด หรือจัสทรานแก้ของในใบด้วย (จำนวนจุด/ชิ้นไม่ตรง)
+              const cross = movedDate.filter((x) => x.crossCycle || x.changed);
+              const same = movedDate.filter((x) => !x.crossCycle && !x.changed);
+              return (
+                <>
+                  {same.length > 0 && (
+                    <div className="text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 mt-2">
+                      <div className="font-semibold text-xs mb-0.5">📅 จัสทรานเปลี่ยนวันที่ใบ {same.length} ใบ — ใบยังอยู่ครบ ไม่ต้องทำอะไร</div>
+                      <ul className="list-disc ml-5 space-y-0.5">
+                        {same.slice(0, 8).map((x) => (
+                          <li key={x.documentNo}>
+                            <b>{x.documentNo}</b> — ย้ายไปวันที่ {thD(x.toDate)} · {x.receipts} จุด · ฿{money(x.amount)} (งวดเดิม ยอดเงินไม่เปลี่ยน)
+                          </li>
+                        ))}
+                        {same.length > 8 && <li>… อีก {same.length - 8} ใบ</li>}
+                      </ul>
+                      <div className="text-natural-muted mt-0.5">ห้ามลบใบเหล่านี้ · ดูใบได้ที่วันที่ใหม่ (ขึ้นว่า "บันทึกแล้ว")</div>
+                    </div>
+                  )}
+                  {cross.length > 0 && (
+                    <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-400 rounded-lg px-3 py-2 mt-2">
+                      <div className="font-bold text-xs mb-0.5">📅 จัสทรานเปลี่ยนวันที่ใบ {cross.length} ใบ — ให้ตรวจ</div>
+                      <ul className="list-disc ml-5 space-y-0.5">
+                        {cross.slice(0, 8).map((x) => (
+                          <li key={x.documentNo}>
+                            <b>{x.documentNo}</b> — ระบบเราลงวันที่ {thD(x.fromDate)} · จัสทรานเป็น {thD(x.toDate)} · {x.receipts} จุด · ฿{money(x.amount)}
+                            {x.crossCycle && <span className="text-rose-700 font-semibold"> · ข้ามงวด</span>}
+                            {x.changed && <span className="text-rose-700 font-semibold"> · จัสทรานแก้ของในใบด้วย ({x.changed})</span>}
+                          </li>
+                        ))}
+                        {cross.length > 8 && <li>… อีก {cross.length - 8} ใบ</li>}
+                      </ul>
+                      <div className="mt-0.5">ใบยังอยู่ในจัสทราน ไม่ใช่ยกเลิก (ห้ามลบ) · ข้ามงวด = ยอดเงินยังตกอยู่งวดเดิม ให้ถามทีมว่าวันที่ไหนถูก แล้วแจ้งผู้ดูแลระบบ · แก้ของในใบ = ไปที่วันที่ใหม่ แล้วกด "🔄 อัปเดตใบนี้"</div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
             {driftDocs.length > 0 && (
               <div className="text-[11px] text-amber-900 bg-amber-50 border-2 border-amber-400 rounded-lg px-3 py-2 mt-2">
                 <div className="font-bold text-xs mb-1">
