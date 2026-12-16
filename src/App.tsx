@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import FuelTripTab from './experimental/FuelTripTab'; // [ทดลอง] แยก 100%
 import { fillBoxFromJastran, qtyOf } from './jastranSync'; // จำนวนตามจัสทราน (แชร์ backend)
+import { type RateConflict, findRateConflicts, missingCyclePrices, isConflictWarning, cleanDistrict } from './rateNames'; // กติกากลางชื่อพื้นที่/ราคาชนกัน (r51)
 import { parseServiceAreas, inServiceArea, suspectDupReceipts } from './serviceArea'; // พื้นที่ให้บริการสาขา (แชร์ backend)
 import { originBlockMessage, parseOriginCodes, invalidOriginInput } from './docOrigin'; // JB+2 หลัก = สาขาต้นทาง (แชร์ backend)
 import {
@@ -14,7 +15,7 @@ import {
 } from './types';
 import { exportCycleToExcel, exportPerVehicleReport, downloadRateTemplate, downloadFuelTemplate, exportBranchSummary, tripSubRows, exportDriverKpi, exportCostAreas, exportRatesToExcel } from './excel-export';
 import { summarizeByVehicle, isUnspecifiedName, normPlate, normDoc, makeCollectBackCheck } from './calc';
-import { confirmDelete, confirmAction, confirmPassword, notify, alertBox, reportBox, promptNote, promptBank } from './ui';
+import { confirmDelete, confirmAction, confirmPassword, notify, alertBox, reportBox, promptNote, promptBank, pickDistrictNames } from './ui';
 import { fmtAccountNo, normDriver, checkAccountNo, type BankImportRow } from './bankAccounts'; // เลขบัญชีคนขับ (ใบปะ)
 // token เซสชัน (server ใช้ตัดสินสิทธิ์ + บังคับ login ทุก /api ตั้งแต่ r46) — เก็บแยกจากข้อมูลผู้ใช้
 import { TOKEN_KEY, getToken, authFetch, AUTH_EXPIRED_EVENT, signalAuthExpired } from './authFetch';
@@ -64,6 +65,9 @@ const money = (n: number) => n.toLocaleString('th-TH', { minimumFractionDigits: 
 // จำนวน: ตัดทศนิยมที่ 2 ตำแหน่ง (ไม่ปัดขึ้น) กัน float error เช่น 1.9999999998 -> 1.99
 const qtyFmt = (n: number) => String(Math.floor(((n ?? 0) + 1e-9) * 100) / 100);
 
+// วันนี้ตามเวลาไทย (YYYY-MM-DD)
+const thaiToday = () => new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10);
+
 export default function App() {
   const [db, setDb] = useState<DatabaseState>(EMPTY);
   PRINT_NOTES = db.tripNotes || []; // ใบพิมพ์ทุกเส้นทางใช้หมายเหตุชุดล่าสุด (ดูคำอธิบายที่ PRINT_NOTES)
@@ -106,7 +110,10 @@ export default function App() {
       }
       // 401 = เซสชันตาย (ยกเว้นหน้า login ที่ 401 แปลว่ารหัสผิด) -> พากลับหน้า login
       if (res.status === 401 && url !== '/api/branch-login') signalAuthExpired();
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'เกิดข้อผิดพลาด');
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw Object.assign(new Error(data.error || 'เกิดข้อผิดพลาด'), { data }); // data = รายละเอียดให้หน้าจอถามต่อได้ (เช่น ชื่ออำเภอสะกดผิด)
+      }
       return res.json();
     }
     throw new Error('เซิร์ฟเวอร์ไม่พร้อมชั่วคราว (restart อยู่) — รอสักครู่แล้วลองใหม่');
@@ -360,6 +367,15 @@ export default function App() {
             </div>
           ) : (
             <>
+            {tab !== 'rates' && (() => {
+              const m = missingCyclePrices(db.cycles, db.rateOverrides || [], db.rateMasters, effBranchId, cycle, thaiToday());
+              return m && (
+                <div className="bg-rose-50 border-2 border-rose-500 rounded-xl p-3 mb-3 text-xs text-rose-900 font-semibold flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>ราคาเฉพาะรอบของงวดนี้หายไป {m.missing.length} จาก {m.prevCount} รายการ (เทียบ "{m.prevName}") — ใบที่บันทึกตอนนี้อาจได้ราคาผิด ให้ผู้ดูแลราคา (admin) เปิดหน้า Master ราคาขนส่ง แล้วกด "คัดลอกที่ขาด" ก่อน</span>
+                </div>
+              );
+            })()}
             {tab === 'calc' && <CalcTab db={db} cycle={cycle} cycleTrips={cycleTrips} api={api} aiEnabled={aiEnabled} branchId={effBranchId}
               reload={() => fetchState(selectedCycleId)} gotoCycle={(id: string) => fetchState(id)} showToast={showToast} />}
             {tab === 'jastran' && <JastranTab key="jas-normal" db={db} cycle={cycle} cycleTrips={cycleTrips} api={api} branchId={effBranchId}
@@ -814,7 +830,7 @@ function CalcTab({ db, cycle, cycleTrips, api, aiEnabled, branchId, reload, goto
       const saved = await api('/api/trips', 'POST', { extracted: pending.extracted, fileName: pending.fileName, branchId, overwrite });
       const cy = saved?._cycle;
       const msg = saved?._overwritten ? `ทับใบเดิม + บันทึกเข้ารอบ "${cy?.name}" แล้ว`
-        : saved?._cycleCreated ? `เปิดรอบ "${cy?.name}" อัตโนมัติ + บันทึกแล้ว` : `บันทึกเข้ารอบ "${cy?.name}" แล้ว`;
+        : saved?._cycleCreated ? `เปิดรอบ "${cy?.name}" อัตโนมัติ${saved._copiedOverrides ? ` (คัดลอกราคาเฉพาะรอบ ${saved._copiedOverrides} รายการ)` : ''} + บันทึกแล้ว` : `บันทึกเข้ารอบ "${cy?.name}" แล้ว`;
       showToast('success', msg);
       setPending(null);
       if (cy?.id && cy.id !== cycle?.id) gotoCycle(cy.id); // สลับไปรอบที่ใบนั้นเข้าจริง
@@ -1207,7 +1223,7 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
       const saved = await api('/api/trips', 'POST', { extracted: pending.extracted, fileName: pending.fileName, branchId, overwrite, jastranNo: pending.srcDocNo, jastranSig: pending.srcSig });
       const cy = saved?._cycle;
       const msg = saved?._overwritten ? `ทับใบเดิม + บันทึกเข้ารอบ "${cy?.name}" แล้ว`
-        : saved?._cycleCreated ? `เปิดรอบ "${cy?.name}" อัตโนมัติ + บันทึกแล้ว` : `บันทึกเข้ารอบ "${cy?.name}" แล้ว`;
+        : saved?._cycleCreated ? `เปิดรอบ "${cy?.name}" อัตโนมัติ${saved._copiedOverrides ? ` (คัดลอกราคาเฉพาะรอบ ${saved._copiedOverrides} รายการ)` : ''} + บันทึกแล้ว` : `บันทึกเข้ารอบ "${cy?.name}" แล้ว`;
       // 🔁 server บวกค่าขนกลับจากหมายเหตุจัสทรานให้อัตโนมัติ -> บอกคนกดว่าบวกแล้วเท่าไร / หรือทำไมไม่บวก
       const rf = saved?._returnFee;
       if (rf?.added) showToast('success', `${msg} · บวกค่าขนกลับ ฿${money(rf.added)} ตามหมายเหตุจัสทรานให้อัตโนมัติ`);
@@ -1771,6 +1787,8 @@ function ReviewBoard({ pending, setPending, onPreview, onSave, existingTrips = [
   if (isDup) blockReasons.push(`เลขใบกระจายซ้ำ (มีอยู่แล้วใน ${dupCycleName})`);
   if (needsBox) blockReasons.push('ยังไม่กรอกจำนวนกล่อง (ผู้ส่งส่งเป็นชิ้น)');
   if (noVehicle) blockReasons.push('ไม่มีทะเบียนรถนี้ใน Master — เพิ่มรถที่เมนู "รถ & คนขับ" ก่อน');
+  // 🔒 แถวราคาชื่อเดียวกันราคาไม่เท่ากัน -> รอ admin เลือกก่อน (server บล็อกอีกชั้น)
+  for (const w of (prev.warnings || []).filter(isConflictWarning)) blockReasons.push(w);
   if (noPrice) blockReasons.push('ไม่เจอราคาขนส่งของปลายทาง — เพิ่มราคาใน Master / แก้ปลายทางให้ตรง');
   // 👁 เปิดจากหน้า "ทะเบียนไม่รู้จัก" = ดูได้ แต่บันทึกไม่ได้ (รถไม่เกี่ยวกับการคิดค่าเที่ยว)
   //
@@ -3593,6 +3611,7 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
   // ผล rate-impact หลังแก้ราคา (แถบเตือนใบที่กระทบ) — ต้องอยู่ก่อน early return (React hook order)
   const [impact, setImpact] = useState<any>(null);
   const [impactBusy, setImpactBusy] = useState(false);
+  const [fixBusy, setFixBusy] = useState(false); // กำลังเลือกราคาที่ชนกัน / คัดลอกราคาที่ขาด
   // สลับรอบ/สาขา -> เคลียร์แถบ + bump token (กัน response ที่ค้างท่อกลับมา set แถบของรอบเก่า)
   const impactReqRef = useRef(0);
   useEffect(() => { impactReqRef.current++; setImpact(null); }, [cycle?.id, branchId]);
@@ -3609,12 +3628,27 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
     const clearFile = () => { if (rateFileRef.current) rateFileRef.current.value = ''; };
     setImporting(true);
     let prev: any;
+    let nameFixes: Record<string, string> = {};
     try {
       // แท็บ "ราคาเฉพาะรอบ" -> ส่ง cycleId ไปด้วย = นำเข้าลงราคาเฉพาะรอบนั้น ไม่แตะ Master
       // (ราคาจากส่วนกลางเปลี่ยนทุกครึ่งเดือนตามน้ำมัน — ถ้าเขียน Master จะกระทบทุกงวดย้อนหลัง)
       prev = await api('/api/import-rates?dryRun=1', 'POST', { branchId, fileBase64: b64, cycleId: importCycleId });
+      // ชื่ออำเภอน่าจะสะกดผิด -> ต้องเลือกชื่อที่ถูกก่อน แล้วเทียบราคาใหม่ด้วยชื่อที่แก้แล้ว
+      while (prev.nameIssues?.length) {
+        const picked = await pickDistrictNames(prev.nameIssues);
+        if (!picked) { setImporting(false); clearFile(); return; }
+        nameFixes = { ...nameFixes, ...picked };
+        prev = await api('/api/import-rates?dryRun=1', 'POST', { branchId, fileBase64: b64, cycleId: importCycleId, nameFixes });
+      }
     } catch (e: any) { setImporting(false); clearFile(); return showToast('error', e.message); }
     setImporting(false);
+    if (prev.conflictInFileCount) {
+      clearFile();
+      return alertBox('นำเข้าไม่ได้ — ในไฟล์มีราคาชนกัน', [
+        `ปลายทางเดียวกันแต่ราคาไม่เท่ากัน ${prev.conflictInFileCount} คู่ แก้ไฟล์ให้เหลือราคาเดียวแล้วนำเข้าใหม่:`,
+        ...prev.conflictInFile.slice(0, 15).map((x: string) => `• ${x}`),
+      ].join('\n'), 'error');
+    }
 
     const money = (n: any) => Number(n).toLocaleString('th-TH', { maximumFractionDigits: 2 });
     // โหมดรอบ: ถึงราคาจะ "เท่าเดิม" ก็ยังต้องนำเข้า เพื่อ "ล็อก" ราคาไว้กับรอบนั้น
@@ -3623,8 +3657,7 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
       clearFile();
       return alertBox('ไม่มีอะไรต้องเปลี่ยน', [
         `ราคาในไฟล์ตรงกับระบบ ${prev.sameCount} รายการ`,
-        // เดิมไม่บอกว่ามีแถวถูกข้าม -> ทีมเห็น "ไม่มีอะไรต้องเปลี่ยน" ทั้งที่ราคาไม่อัปเดต (เหตุจริง เชียงราย 6 ธ.ค.69)
-        ...(prev.ambiguousCount ? [`⚠️ ข้าม ${prev.ambiguousCount} แถว: ในระบบมีราคาเงื่อนไขเหมือนกันหลายรายการ แยกไม่ออกว่าจะอัปเดตตัวไหน — แก้ในหน้า Master โดยตรง`, ...(prev.ambiguous || []).slice(0, 10).map((x: string) => `   • ${x}`)] : []),
+        // ต้องบอกแถวที่ถูกข้ามเสมอ -> เดิมทีมเห็น "ไม่มีอะไรต้องเปลี่ยน" ทั้งที่ราคาไม่อัปเดต (เหตุจริง เชียงราย 6 ธ.ค.69)
         ...(prev.blockedByFutureCount ? [`⚠️ ข้าม ${prev.blockedByFutureCount} แถว: มีราคาตั้งล่วงหน้าไว้แล้ว — แก้ในหน้า Master โดยตรง`, ...(prev.blockedByFuture || []).slice(0, 10).map((x: string) => `   • ${x}`)] : []),
         ...(prev.missingCount ? [`มีในระบบแต่ไม่มีในไฟล์ ${prev.missingCount} รายการ — คงไว้ตามเดิม`] : []),
         ...(prev.unknownNames || []).map((x: string) => `⚠️ ${x}`),
@@ -3654,11 +3687,9 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
           `<div style="color:#991B1B;font-size:12px;margin-top:4px">แก้ชื่อในไฟล์ให้ตรงกับใบจัสทราน หรือปิดแถวเก่าในหน้า Master ก่อน แล้วค่อยนำเข้า</div></div>`
         : '',
       // แถวที่ถูกข้าม — ต้องเห็นก่อนกดยืนยัน (เดิมเห็นแค่ตอนนำเข้าเสร็จ / ไม่เห็นเลยในโหมดรอบ)
-      (prev.ambiguousCount || prev.blockedByFutureCount)
+      prev.blockedByFutureCount
         ? `<div style="background:#FEF2F2;border:1px solid #FCA5A5;border-radius:8px;padding:6px 10px;margin-bottom:8px">` +
-          `<b style="color:#B91C1C">⚠️ ข้าม ${(prev.ambiguousCount || 0) + (prev.blockedByFutureCount || 0)} แถว — แถวเหล่านี้จะไม่ถูกอัปเดต</b>` +
-          (prev.ambiguousCount ? `<div style="margin-top:4px"><b>ในระบบมีราคาเงื่อนไขเหมือนกันหลายรายการ แยกไม่ออก ${prev.ambiguousCount}</b></div>` +
-            rows(prev.ambiguous || [], prev.ambiguousCount, 10, (x: any) => `<div>• ${esc(x)}</div>`) : '') +
+          `<b style="color:#B91C1C">⚠️ ข้าม ${prev.blockedByFutureCount} แถว — แถวเหล่านี้จะไม่ถูกอัปเดต</b>` +
           (prev.blockedByFutureCount ? `<div style="margin-top:4px"><b>มีราคาตั้งล่วงหน้าไว้แล้ว ${prev.blockedByFutureCount}</b></div>` +
             rows(prev.blockedByFuture || [], prev.blockedByFutureCount, 10, (x: any) => `<div>• ${esc(x)}</div>`) : '') +
           `<div style="color:#991B1B;font-size:12px;margin-top:4px">แก้ในหน้า Master (ปิดหรือลบแถวที่ซ้ำ) แล้วนำเข้าใหม่</div></div>`
@@ -3693,7 +3724,7 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
 
     setImporting(true);
     try {
-      const res = await api('/api/import-rates', 'POST', { branchId, fileBase64: b64, cycleId: importCycleId });
+      const res = await api('/api/import-rates', 'POST', { branchId, fileBase64: b64, cycleId: importCycleId, nameFixes });
       showToast('success', (res.cycleMode ? `นำเข้าราคารอบ "${res.cycleName}" สำเร็จ — ` : 'นำเข้าสำเร็จ — ') +
         `เพิ่มใหม่ ${res.createdCount} · อัปเดต ${res.updatedCount} · เท่าเดิม ${res.sameCount}`);
       if (res.summary?.length) alertBox('สรุปการนำเข้าราคา', res.summary.join('\n'));
@@ -3712,7 +3743,7 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
     if (!form.provinceName || !form.price) return showToast('warning', 'กรอกจังหวัดและราคา');
     // Peat mass คิดชิ้นเสมอ · บวกเพิ่มตายตัว = เหมา · เก็บคืน/งานปกติ เลือกเหมา/ชิ้นได้ (เก็บคืนเหมา = ใช้เมื่อเก็บคืนอย่างเดียว)
     const priceType = form.productCategory === 'peat_mass' ? 'piece' : form.productCategory === 'fixed_addon' ? 'flat' : form.priceType;
-    const payload = {
+    const payload: any = {
       ...form, branchId, priceType,
       pieceThreshold: form.pieceThreshold ? +form.pieceThreshold : null,
       minQty: form.minQty ? +form.minQty : null,
@@ -3722,6 +3753,24 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
       productKeyword: form.productKeyword?.trim() || '',
       rateGroup: form.rateGroup?.trim() || '',
     };
+    // บันทึก — ถ้า server สงสัยว่าชื่ออำเภอสะกดผิด ให้เลือกชื่อที่ถูกแล้วส่งใหม่ · คืน false = ยังไม่ได้บันทึก
+    const send = async (url: string, method: string): Promise<boolean> => {
+      for (;;) {
+        try { await api(url, method, payload); return true; }
+        catch (e: any) {
+          const issue = e.data?.nameIssue;
+          if (!issue) { showToast('error', e.message); return false; }
+          const picked = await pickDistrictNames([issue]);
+          if (!picked) return false;
+          const good = picked[issue.key];
+          if (!good) { payload.confirmName = true; continue; }
+          const swap = (d: string) => d.split('+').map((p) => (cleanDistrict(p) === issue.name ? good : p.trim())).join('+');
+          const typed = String(payload.districtName).split('+').map((p: string) => p.trim()).find((p: string) => cleanDistrict(p) === issue.name);
+          payload.districtName = swap(String(payload.districtName));
+          if (typed) payload.destinationName = String(payload.destinationName || '').replace(typed, good);
+        }
+      }
+    };
     if (editId) {
       // จังหวัดเดิมของ rate (ก่อนแก้) — ถ้าฟอร์มเปลี่ยนจังหวัด ใบจังหวัดเดิมต้องถูกตรวจด้วย
       const prevRate = (db.rateMasters as RateMaster[]).find((x) => x.id === editId);
@@ -3729,11 +3778,11 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
       // rate เดิมเป็นแบบ keyword/หมวดพิเศษ (ไม่ผูกจังหวัด) -> ให้ server ตรวจทั้งรอบ (ค่าเดิม client เห็น server ไม่เห็น)
       const wasKeywordBased = !!prevRate && ((prevRate.productCategory || 'normal') !== 'normal' ||
         !!prevRate.receiverKeyword || !!prevRate.senderKeyword || !!prevRate.productKeyword);
-      await api(`/api/rate-masters/${editId}`, 'PUT', payload);
+      if (!(await send(`/api/rate-masters/${editId}`, 'PUT'))) return;
       showToast('success', 'บันทึกการแก้ไขแล้ว');
       void checkImpact([editId], prevProv, wasKeywordBased); // แก้ผ่านฟอร์มก็เปลี่ยนราคา/เงื่อนไขได้ -> เช็คใบที่กระทบเหมือน saveCell (Codex P2)
     } else {
-      await api('/api/rate-masters', 'POST', payload);
+      if (!(await send('/api/rate-masters', 'POST'))) return;
       showToast('success', 'เพิ่มราคาแล้ว');
     }
     setForm(blank); setEditId(null); reload();
@@ -3941,8 +3990,76 @@ function RatesTab({ db, api, branchId, cycle, reload, showToast, canEdit = false
     finally { setImpactBusy(false); }
   };
 
+  // 🔒 r51: ราคาชนกัน (ชื่อเดียวกันราคาไม่เท่ากัน) + ราคาเฉพาะรอบหาย — คิดจากราคาที่งวดนี้ใช้จริงเสมอ ไม่ว่าเปิดแท็บไหน
+  const cycleOv: RateOverride[] = cycle ? (db.rateOverrides || []).filter((o: RateOverride) => o.cycleId === cycle.id && o.branchId === branchId) : [];
+  const conflicts = cycle ? findRateConflicts(allRates, new Map(cycleOv.map((o) => [o.rateMasterId, o])), cycle.startDate, cycle.endDate) : [];
+  const lost = missingCyclePrices(db.cycles, db.rateOverrides || [], db.rateMasters, branchId, cycle, thaiToday());
+  const canFix = canEdit && cycle && cycle.status !== 'closed';
+  const saveForCycle = async (items: { rateMasterId: string; price: number; pieceThreshold: number | null }[], done: string) => {
+    setFixBusy(true);
+    try {
+      await api('/api/rate-overrides/bulk-upsert', 'POST', { items: items.map((x) => ({ ...x, branchId, cycleId: cycle.id })) });
+      showToast('success', done);
+      reload();
+      void checkImpact(items.map((x) => x.rateMasterId)); // กฎเหล็ก: ราคาเปลี่ยน ใบของงวดต้องตาม
+    } catch (e: any) { showToast('error', e.message); }
+    finally { setFixBusy(false); }
+  };
+  const pickConflict = async (c: RateConflict, row: RateConflict['rows'][number]) => {
+    if (!(await confirmAction({
+      title: `ใช้ราคา ${money(row.price)} ?`,
+      text: `${c.label} — ตั้งให้ทั้ง ${c.rows.length} แถวเท่ากัน เฉพาะรอบ "${cycle.name}" · ใบในรอบนี้ที่ใช้ราคานี้จะคำนวณใหม่ทันที`,
+      confirmText: `ใช้ ${money(row.price)}`,
+    }))) return;
+    await saveForCycle(c.rows.map((r) => ({ rateMasterId: r.id, price: row.price, pieceThreshold: row.threshold })), `ตั้งราคา ${c.label} = ${money(row.price)} แล้ว`);
+  };
+  const copyLost = async () => {
+    if (!lost || !(await confirmAction({
+      title: `คัดลอกราคาที่ขาด ${lost.missing.length} รายการ?`,
+      text: `จาก "${lost.prevName}" มาที่ "${cycle.name}" — รายการที่ตั้งไว้แล้วในรอบนี้ไม่ถูกทับ · ใบที่บันทึกไปแล้วจะคำนวณใหม่ทันที`,
+      confirmText: 'คัดลอก',
+    }))) return;
+    await saveForCycle(lost.missing.map((o) => ({ rateMasterId: o.rateMasterId, price: o.price, pieceThreshold: o.pieceThreshold ?? null })), `คัดลอกราคา ${lost.missing.length} รายการแล้ว`);
+  };
+
   return (
     <Section title="Master ราคาขนส่ง" icon={Tag}>
+      {lost && (
+        <div className="bg-rose-50 border-2 border-rose-500 rounded-xl p-3 mb-3 text-xs text-rose-900 space-y-2">
+          <div className="font-bold flex items-center gap-1.5">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            ราคาเฉพาะรอบหายไป {lost.missing.length} จาก {lost.prevCount} รายการ (เทียบ "{lost.prevName}") — ตอนนี้ใช้ราคาหลักแทน
+          </div>
+          {canFix && (
+            <button type="button" disabled={fixBusy} onClick={() => { void copyLost(); }} className="bg-rose-600 hover:bg-rose-700 text-white rounded-lg px-4 py-1.5 font-bold disabled:opacity-50">
+              คัดลอกที่ขาด {lost.missing.length} รายการ
+            </button>
+          )}
+        </div>
+      )}
+      {conflicts.length > 0 && (
+        <div className="bg-rose-50 border-2 border-rose-500 rounded-xl p-3 mb-3 text-xs text-rose-900 space-y-2">
+          <div className="font-bold flex items-center gap-1.5">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            ราคาชนกัน {conflicts.length} ปลายทาง ในรอบ {cycle.name} — ชื่อเดียวกันแต่ราคาไม่เท่ากัน
+          </div>
+          <div>ใบที่ไปปลายทางเหล่านี้จะบันทึกไม่ได้ จนกว่าจะเลือกราคาที่ถูก{canFix ? (conflicts.some((c) => !c.masterOnly) ? ' (กดที่ราคา)' : '') : canEdit ? '' : ' — แจ้งผู้ดูแลราคา (admin)'}</div>
+          <div className="max-h-64 overflow-y-auto divide-y divide-rose-200">
+            {conflicts.map((c) => (
+              <div key={c.key} className="py-1.5 flex flex-wrap items-center gap-2">
+                <span className="font-semibold min-w-[200px]">{c.label}</span>
+                {c.rows.map((r) => (
+                  <button key={r.id} type="button" disabled={!canFix || fixBusy || c.masterOnly} onClick={() => { void pickConflict(c, r); }}
+                    className="bg-white border border-rose-400 rounded-lg px-2.5 py-1 enabled:hover:bg-rose-100 disabled:cursor-default">
+                    <b>{money(r.price)}</b>{r.threshold != null ? ` (จุดตัด ${r.threshold})` : ''} <span className="text-slate-500">แถว "{r.name}" เริ่ม {r.from || '-'}</span>
+                  </button>
+                ))}
+                {c.masterOnly && <span className="w-full">หมวดนี้ใช้ราคาหลักทุกรอบ — {canEdit ? 'กดแท็บ "ราคาหลัก" แล้วแก้ 2 แถวนี้ให้ราคาเท่ากัน' : 'แจ้งผู้ดูแลราคา (admin) ให้แก้ 2 แถวนี้ให้เท่ากัน'}</span>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {/* 🚨 แถบนี้ขึ้นเฉพาะตอน "อัปเดตอัตโนมัติไม่สำเร็จ" — ปกติระบบอัปเดตให้เองเงียบๆ แล้วแจ้งผลเป็น toast
           ยอดยังไม่ตรงกับราคาล่าสุด = รายงาน/Dashboard ผิดอยู่ จึงต้องแดงและไม่มีปุ่มปิดทิ้ง */}
       {impact && (

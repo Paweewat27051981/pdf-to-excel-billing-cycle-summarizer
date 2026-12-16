@@ -13,6 +13,9 @@ serviceAccountKey.json
 # ข้อมูล sandbox local (รัน dev) — ไม่ขึ้น production
 db.json
 
+# โฟลเดอร์ทดลองรัน server แยก (ลบทิ้งหลังรันทุกครั้ง)
+_testrun-*/
+
 # รูปแนบที่ผู้ใช้อัปโหลด (หลักฐาน/ความลับลูกค้า) — เก็บบน NAS เท่านั้น ห้ามขึ้น repo
 uploads/
 jastran-data/

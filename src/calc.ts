@@ -26,6 +26,7 @@ import {
   MoneyKind,
   CycleHalf,
 } from './types';
+import { cleanDistrict, rateRowKey, samePrice, conflictText, findRival } from './rateNames.js';
 
 // ---------------------------------------------------------------------------
 // การปัดเศษ
@@ -231,6 +232,7 @@ export interface RateMatch {
   rateType: PriceType;
   rateValue: number;
   threshold?: number | null;
+  conflict?: string;        // มีอีกแถวชื่อเดียวกันราคาไม่เท่ากัน (r51)
 }
 
 // ชื่อสินค้าที่นับเป็น "งานเก็บคืน" — ใช้ทั้งตอนคิดเงิน (isCollect) และด่านนอกพื้นที่ (makeCollectBackCheck)
@@ -333,7 +335,10 @@ export function matchRate(
     let best = same[0], bestScore = distScore(same[0]);
     for (const r of same.slice(1)) { const s = distScore(r); if (s > bestScore) { best = r; bestScore = s; } }
     const ov = overrides?.get(best.id);
-    return { rateMasterId: best.id, rateType: best.priceType, rateValue: ov ? ov.price : best.price, threshold: ov ? ov.pieceThreshold : (best.pieceThreshold ?? null) };
+    // แถวชื่อเดียวกันอีกแถวราคาไม่เท่ากัน -> บอกให้รู้ (เดิมหยิบตัวแรกเงียบ ๆ = จ่ายผิด)
+    const key = rateRowKey(best);
+    const rival = same.find((r) => r.id !== best.id && rateRowKey(r) === key && !samePrice(r, best, overrides));
+    return { ...(rival ? { conflict: conflictText(best, rival, overrides) } : {}), rateMasterId: best.id, rateType: best.priceType, rateValue: ov ? ov.price : best.price, threshold: ov ? ov.pieceThreshold : (best.pieceThreshold ?? null) };
   };
 
   return { flat: pick('flat'), piece: pick('piece') };
@@ -366,16 +371,19 @@ function editDistance(a: string, b: string): number {
 type ImportRateRow = Pick<RateMaster, 'provinceName' | 'districtName' | 'priceType'> &
   Partial<Pick<RateMaster, 'productCategory' | 'rateGroup' | 'receiverKeyword' | 'senderKeyword' | 'productKeyword' | 'minQty' | 'maxQty'>>;
 
+// ชื่ออำเภอที่น่าจะสะกดผิด (ต่างจากชื่อในใบจริง 1 ตัวอักษร) — ต้องให้คนเลือกก่อนบันทึก (r51)
+export interface RateNameIssue { key: string; province: string; name: string; suggest: string[] }
+
 export function rateImportNameWarnings(
   rows: ImportRateRow[],
   existing: RateMaster[],                                // ราคาของสาขาที่ใช้งานอยู่ ณ วันอ้างอิง
   seen: { provinceRaw: string; districtRaw: string }[],  // ปลายทางที่เคยมีในใบจริงของสาขานี้
-): { unknownName: string[]; nearDuplicate: string[] } {
-  const parts = (d: string) => (d || '').split('+').map((s) => normDistrict(stripParen(s))).filter(Boolean);
+): { unknownName: string[]; nearDuplicate: string[]; nameIssues: RateNameIssue[] } {
+  const parts = (d: string) => (d || '').split('+').map((s) => cleanDistrict(s)).filter(Boolean);
   // ปลายทางในใบจริง แยกตามจังหวัด (normalize แล้ว)
   const seenByProv = new Map<string, Set<string>>();
   for (const s of seen) {
-    const p = normProvince(s.provinceRaw), d = normDistrict(stripParen(s.districtRaw));
+    const p = normProvince(s.provinceRaw), d = cleanDistrict(s.districtRaw);
     if (!p || !d) continue;
     if (!seenByProv.has(p)) seenByProv.set(p, new Set());
     seenByProv.get(p)!.add(d);
@@ -443,6 +451,7 @@ export function rateImportNameWarnings(
   };
 
   const unknownName: string[] = [], nearDuplicate: string[] = [];
+  const nameIssues: RateNameIssue[] = [];
   const doneUnknown = new Set<string>();
   const bucketKey = (r: ImportRateRow) => `${normProvince(r.provinceName)}|${cond(r)}|`;
   const exIdx = new Map<string, RateMaster[]>();
@@ -463,12 +472,14 @@ export function rateImportNameWarnings(
         const near = p.length < 4 ? [] : lookup(seenIdxFor(r.provinceName, ds), '', p)
           .filter((x) => x.length >= 4 && editDistance(x, p) <= 1);
         if (!near.length) continue;
+        nameIssues.push({ key: k, province: r.provinceName, name: p, suggest: near });
         unknownName.push(`"${p}" จ.${r.provinceName} — ไม่เคยพบในใบจริงของสาขานี้ หมายถึง "${near[0]}" หรือเปล่า?`);
       }
     }
     // แถวที่จังหวัด+เงื่อนไขเดียวกัน แต่ชื่ออำเภอเขียนต่างกันเล็กน้อย = จะมี 2 แถวแข่งกันใน matchRate
     const competes = (o: ImportRateRow) =>
       groupOverlap(o, r) &&
+      rateRowKey(o) !== rateRowKey(r) &&                              // ระบบนับเป็นแถวเดียวกันแล้ว (r51) -> อัปเดตพร้อมกัน ไม่ใช่แถวซ้อน
       norm(o.districtName) !== norm(r.districtName) &&                // ชื่อเดียวกันเป๊ะ = แถวเดียวกัน (จะถูกอัปเดต)
       sameName(o.districtName, r.districtName, r.provinceName);
     const bk = bucketKey(r), cn = canon(r.districtName, r.provinceName);
@@ -485,7 +496,7 @@ export function rateImportNameWarnings(
     }
     for (const nk of nearKeys(cn)) addIdx(fileIdx, bk + nk, r);
   });
-  return { unknownName, nearDuplicate };
+  return { unknownName, nearDuplicate, nameIssues };
 }
 
 // ราคาชุดอำเภอ (เช่น "เมือง+คีรีมาศ" = 1400 / "เมือง+น้ำปาด" = 2350) — เทียบ "รายจังหวัด"
@@ -522,11 +533,12 @@ export function matchCombinedFlatDests(
   rates: RateMaster[],
   refDate: string,
   overrides?: Map<string, { price: number; pieceThreshold: number | null }>
-): { exact: number | null; floor: number | null } {
+): { exact: number | null; floor: number | null; conflict?: string } {
   const dm = (a: string, b: string) => placeContains(a, b) || placeContains(b, a);
   const provOk = (prov: string, r: RateMaster) =>
     placeContains(prov, r.provinceName) || placeContains(prov, r.provinceShort) || placeContains(r.provinceName, prov);
   let exact: number | null = null, floor: number | null = null;
+  const matched: RateMaster[] = [];
   for (const r of rates) {
     if (r.status !== 'active' || r.priceType !== 'flat') continue;
     if ((r.productCategory || 'normal') !== 'normal') continue;
@@ -550,9 +562,15 @@ export function matchCombinedFlatDests(
     // ราคาเฉพาะรอบ (ถ้ามี) ทับราคาหลัก — เหมือน matchRate/matchTieredFlat
     const ov = overrides?.get(r.id);
     const eff = ov ? ov.price : r.price;
+    matched.push(r);
     if (outKeys.size === 0 && rDistricts.length === inRaw.length) {
       if (exact === null || eff < exact) exact = eff;      // ตรงชุดพอดี
     } else if (floor === null || eff > floor) floor = eff;  // ครบชุด + มีจุดอื่นเพิ่ม (ในหรือนอกจังหวัด)
+  }
+  // ชุดเดียวกัน (สลับลำดับ/เขียนต่างกัน) แต่ราคาไม่เท่ากัน
+  for (const a of matched) {
+    const b = matched.find((x) => x.id !== a.id && rateRowKey(x) === rateRowKey(a) && !samePrice(x, a, overrides));
+    if (b) return { exact, floor, conflict: conflictText(a, b, overrides) };
   }
   return { exact, floor };
 }
@@ -563,7 +581,8 @@ export function matchTieredFlat(
   ctx: { province: string; totalBoxes: number; receiverNames: string[]; senderNames: string[]; productNames: string[] },
   rates: RateMaster[],
   refDate: string,
-  overrides?: Map<string, { price: number; pieceThreshold: number | null }>
+  overrides?: Map<string, { price: number; pieceThreshold: number | null }>,
+  onMatch?: (r: RateMaster) => void // แถวที่ถูกเลือก (ใช้ตรวจราคาชนกัน)
 ): number | null {
   // รองรับหลายคำสะกดคั่นด้วย | เช่น "วิ่งย่อยไม่เกิน 13 จุด|วิ่งย่อย≤13จุด" (เหมือน keyword ของกฎตัวหาร)
   const anyContains = (arr: string[], kw: string) => arr.some((n) => textContainsAny(n, kw));
@@ -585,9 +604,22 @@ export function matchTieredFlat(
     if (r.maxQty != null && ctx.totalBoxes > r.maxQty) continue;
     // ราคาเฉพาะรอบ (ถ้ามี) ทับราคาหลักของ rate row นี้ — เหมือน matchRate
     const ov = overrides?.get(r.id);
+    onMatch?.(r);
     return ov ? ov.price : r.price;
   }
   return null;
+}
+
+// ราคาเก็บคืนที่ผูกกับชื่อร้าน(ผู้ส่ง)/ผู้รับ — ชนะราคาเก็บคืนตามจังหวัด
+function findCollectByKeyword(r: { senderName: string; receiverName: string }, rates: RateMaster[], refDate: string): RateMaster | undefined {
+  return rates.find((x) => {
+    if (x.status !== 'active' || x.productCategory !== 'collect_back' || x.priceType !== 'piece') return false;
+    if (!isEffective(refDate, x.effectiveFrom, x.effectiveTo)) return false;
+    if (!x.senderKeyword && !x.receiverKeyword) return false; // ต้องระบุชื่ออย่างน้อย 1
+    if (x.senderKeyword && !textContains(r.senderName, x.senderKeyword)) return false;
+    if (x.receiverKeyword && !textContains(r.receiverName, x.receiverKeyword)) return false;
+    return true;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -645,14 +677,7 @@ export function computeReceipt(
   if (ctx.collectBackHalfPiece) {
     collectPrice = piecePrice != null ? round2(piecePrice / 2) : null;
   } else {
-    const collectByKw = ctx.rates.find((r) => {
-      if (r.status !== 'active' || r.productCategory !== 'collect_back' || r.priceType !== 'piece') return false;
-      if (!isEffective(ctx.refDate, r.effectiveFrom, r.effectiveTo)) return false;
-      if (!r.senderKeyword && !r.receiverKeyword) return false; // ต้องระบุชื่ออย่างน้อย 1
-      if (r.senderKeyword && !textContains(extracted.senderName, r.senderKeyword)) return false;
-      if (r.receiverKeyword && !textContains(extracted.receiverName, r.receiverKeyword)) return false;
-      return true;
-    });
+    const collectByKw = findCollectByKeyword(extracted, ctx.rates, ctx.refDate);
     collectPrice = collectByKw ? collectByKw.price : (matchRate(rateParams, ctx.rates, undefined, 'collect_back').piece?.rateValue ?? null);
   }
   // ราคาเก็บคืน "เหมา" ของปลายทาง (ถ้ามี) — ใช้เฉพาะเที่ยวเก็บคืนอย่างเดียว เทียบกับยอดชิ้นแล้วเลือกสูงกว่า
@@ -867,7 +892,7 @@ export function computeTripDocument(
   const docDestCount = new Set(docDests.map((d) => d.province.replace(/\s/g, '') + '|' + d.district.replace(/\s/g, ''))).size;
   const combo = docDestCount >= 2
     ? matchCombinedFlatDests(docDests, ctx.rates, refDate, ctx.rateOverrides)
-    : { exact: null, floor: null };
+    : { exact: null, floor: null, conflict: undefined };
   let combinedFlat: number | null = combo.exact;
   // ไม่ตรงชุดพอดี -> ลองแบบ "ชุดเป็นส่วนหนึ่งของใบ": ใบวิ่งครบชุด + มีจุดอื่นเพิ่ม (รวมจุดต่างจังหวัด)
   // ราคาชุด = "พื้น" (floor): ใบวิ่งครบชุดต้องไม่ได้น้อยกว่าราคาชุด และไม่น้อยกว่าเหมาสูงสุดต่อจุด
@@ -885,6 +910,7 @@ export function computeTripDocument(
 
   // ราคาเหมาแบบเงื่อนไขพิเศษ (จำนวนกล่อง/ผู้รับ/ผู้ส่ง/สินค้า) เช่น CP All ลำพูน, adidas
   const totalBoxes = trunc2(receipts.reduce((s, r) => s + r.totalQty, 0));
+  let tieredRow: RateMaster | undefined;
   const tieredFlat = matchTieredFlat({
     province: docProvince,
     totalBoxes,
@@ -892,7 +918,7 @@ export function computeTripDocument(
     senderNames: receipts.map((r) => r.senderName),
     // รวมโน้ตท้ายใบ (เช่น "วิ่งย่อยไม่เกิน 13 จุด") เข้าไปด้วย เพื่อจับราคาเหมาแบบมีเงื่อนไขจากโน้ต
     productNames: [...receipts.flatMap((r) => r.items.map((it) => it.productName)), extracted.docNote || ''],
-  }, ctx.rates, refDate, ctx.rateOverrides);
+  }, ctx.rates, refDate, ctx.rateOverrides, (r) => { tieredRow = r; });
 
   // เตือนจำนวนกล่องขั้นต่ำต่อเที่ยว (เช่น เชียงใหม่ ต้อง >=190) — ยกเว้นเที่ยวที่เข้าราคาขั้นบันได
   if (ctx.minBoxes != null && tieredFlat == null && totalBoxes < ctx.minBoxes) {
@@ -1025,6 +1051,44 @@ export function computeTripDocument(
     const a = matchRate({ provinceRaw: r.provinceRaw, districtRaw: r.districtRaw, refDate }, ctx.rates, ctx.rateOverrides, 'fixed_addon').flat;
     if (a) { addonAmount += a.rateValue; addonSeen.add(key); addonByDest.push({ prov: r.provinceRaw || '', dist: r.districtRaw || '', amount: a.rateValue }); }
   }
+
+  // ----- ราคาชนกัน: แถวชื่อเดียวกันราคาไม่เท่ากัน -> ห้ามบันทึกจนกว่า admin จะเลือก (server + หน้าตรวจจับจากคำเตือนนี้) -----
+  // ตรวจ "ทุกราคาที่ใบนี้ใช้คิดเงินจริง" และเฉพาะราคานั้น:
+  //   ตรวจขาด = จ่ายผิดเงียบ ๆ ทั้งที่แผงแดงบอกว่ากันไว้ · ตรวจเกิน = ใบที่คิดถูกอยู่แล้วบันทึกไม่ได้
+  const conflicts = new Set<string>();
+  const note = (m?: RateMatch) => { if (m?.conflict) conflicts.add(m.conflict); };
+  const noteRow = (row: RateMaster | undefined, overrides?: typeof ctx.rateOverrides) => {
+    const rival = row && findRival(row, ctx.rates, overrides, refDate);
+    if (row && rival) conflicts.add(conflictText(row, rival, overrides));
+  };
+  // คนเลือกเหมา/ชิ้นเอง -> ดูเฉพาะแบบที่เลือก · ระบบเลือกให้ -> ทั้งสองแบบมีผลกับการเลือก (Codex P2)
+  const forced = extracted.rateChoice && extracted.rateChoice === rateType ? rateType : null;
+  const useFlat = hasNormal && forced !== 'piece', usePiece = hasNormal && forced !== 'flat';
+  if (useFlat) noteRow(tieredRow, ctx.rateOverrides);
+  if (useFlat && tieredFlat == null && combo.conflict) conflicts.add(combo.conflict);
+  // เหมาทั้งใบ (ขั้นบันได/ชุดอำเภอตรงพอดี) ไม่ได้ใช้ราคาต่อจุดเลย
+  const wholeFlat = rateType === 'flat' && (tieredFlat != null || (combinedFlat != null && !combinedIsSubsetFloor));
+  const checkedDest = new Set<string>();
+  for (const r of receipts) {
+    const at = { provinceRaw: r.provinceRaw, districtRaw: r.districtRaw, refDate };
+    const halfCollect = !!ctx.collectBackHalfPiece && r.collectQty > 0; // ครึ่งของราคาชิ้นงานปกติ
+    const k = `${r.provinceRaw}|${r.districtRaw}|${halfCollect}`;
+    if (!checkedDest.has(k)) {
+      checkedDest.add(k);
+      const m = matchRate(at, ctx.rates, ctx.rateOverrides, 'normal');
+      if (useFlat && !wholeFlat) note(m.flat);
+      if ((usePiece && !wholeFlat) || halfCollect) note(m.piece);
+      note(matchRate(at, ctx.rates, ctx.rateOverrides, 'fixed_addon').flat);
+    }
+    if (r.collectQty > 0 && !ctx.collectBackHalfPiece) {
+      const kw = findCollectByKeyword(r, ctx.rates, refDate);
+      const m = matchRate(at, ctx.rates, undefined, 'collect_back');
+      if (kw) noteRow(kw); else note(m.piece);
+      if (collectOnly) note(m.flat);
+    }
+    if (r.peatQty > 0 && !hasNormal) note(matchRate(at, ctx.rates, undefined, 'peat_mass').piece); // ผสมงานปกติ = ราคาคงที่ ไม่ดูตาราง
+  }
+  warnings.push(...conflicts);
 
   const tripAmount = round2(normalAmount + collectAmount + peatAmount + addonAmount);
 

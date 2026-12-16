@@ -29,7 +29,8 @@ import {
   ExtractedTripDocument,
 } from './src/types.js';
 import { mergeFromJastran, savedToExtracted, tooManyChanges, jastranSigText } from './src/jastranSync.js';
-import { computeTripDocument, normPlate, normDoc, round2, textContains, isDateInCycle, makeCollectBackCheck, matchRate, rateImportNameWarnings } from './src/calc.js';
+import { computeTripDocument, normPlate, normDoc, round2, textContains, isDateInCycle, makeCollectBackCheck, matchRate, rateImportNameWarnings, type RateNameIssue } from './src/calc.js';
+import { rateRowKey, rateLabel, datesOverlap, cleanDistrict, cleanProvince, isConflictWarning } from './src/rateNames.js'; // กติกากลางชื่อพื้นที่/ราคาชนกัน (r51)
 import { bankAccountId, bankDigits, checkAccountNo, findVehicle, planBankImport } from './src/bankAccounts.js'; // เลขบัญชีคนขับ (ใบปะ)
 import { parseBankSheets } from './bank-import.js';
 import { suspectDupReceipts } from './src/serviceArea.js'; // จับบิลซ้ำจากจัสทราน (ใช้ตัวเดียวกับ frontend)
@@ -77,9 +78,12 @@ function recomputeTrip(
   branchId: string
 ): TripDocument {
   // ราคาเฉพาะรอบ -> map (rateMasterId -> {price, threshold}) ของรอบ+สาขานี้
+  // งวดที่ยังไม่ถูกเปิดจริง (ใบแรกของงวด / ตอน preview) -> ใช้ราคาของงวดก่อน = ชุดเดียวกับที่ openCycle จะคัดลอกให้
+  //   เดิมใบแรกของงวดได้ราคาหลัก (เหตุจริง 16 ธ.ค.69 JB0426037432 ชิ้น 9.50 แทน 9.54)
+  const priceCycleId = db.cycles.some((c) => c.id === cycle.id) ? cycle.id : (prevCycleOf(db, cycle)?.id ?? cycle.id);
   const overrides = new Map<string, { price: number; pieceThreshold: number | null }>();
   db.rateOverrides
-    .filter((o) => o.branchId === branchId && o.cycleId === cycle.id)
+    .filter((o) => o.branchId === branchId && o.cycleId === priceCycleId)
     .forEach((o) => overrides.set(o.rateMasterId, { price: o.price, pieceThreshold: o.pieceThreshold ?? null }));
 
   const branch = db.branches.find((b) => b.id === branchId);
@@ -129,12 +133,17 @@ function makeCycle(year: number, month: number, half: 'first' | 'second'): Billi
   };
 }
 
+// งวดก่อนหน้า = งวดล่าสุดที่มีอยู่จริงก่อนงวดนี้ (ข้ามงวดที่ไม่เคยถูกสร้าง — เจ้าของยืนยัน ส.ค.69)
+function prevCycleOf(db: DatabaseState, cycle: BillingCycle): BillingCycle | undefined {
+  const ord = (c: { year: number; month: number; half: string }) => c.year * 100 + c.month * 2 + (c.half === 'first' ? 0 : 1);
+  return db.cycles.filter((c) => c.id !== cycle.id && ord(c) < ord(cycle)).sort((a, b) => ord(b) - ord(a))[0];
+}
+
 // หา/สร้างรอบจาก "วันที่ในใบ" (YYYY-MM-DD) — เปิดรอบอัตโนมัติตามรอบ 1-15 / 16-สิ้นเดือน
-// persist=true จะสร้าง+เพิ่มลง db (ตอนบันทึกจริง), false จะสร้าง object ลอย ๆ (ตอน preview)
+// ไม่เคยเขียนลง db เอง — งวดใหม่คืนเป็น object ลอย ๆ ต้องเปิดผ่าน openCycle() เท่านั้น (คัดลอกราคาเฉพาะรอบให้ด้วย)
 function resolveCycleForDate(
   db: DatabaseState,
-  dateStr: string,
-  persist: boolean
+  dateStr: string
 ): { cycle: BillingCycle | null; created: boolean; closed: boolean; invalid: boolean } {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((dateStr || '').trim());
   if (!m) return { cycle: null, created: false, closed: false, invalid: true };
@@ -144,7 +153,6 @@ function resolveCycleForDate(
   const existing = db.cycles.find((c) => c.year === year && c.month === month && c.half === half);
   if (existing) return { cycle: existing, created: false, closed: existing.status === 'closed', invalid: false };
   const fresh = makeCycle(year, month, half);
-  if (persist) db.cycles.push(fresh);
   return { cycle: fresh, created: true, closed: false, invalid: false };
 }
 
@@ -1147,7 +1155,9 @@ async function startServer() {
         const savedNo = fee ? savedDocNoOf(d) : '';
         // ตรวจทาน: ราคาต่อลังในหมายเหตุ ควร = ครึ่งราคาชิ้นของปลายทางหัวใบ (กฎครึ่งราคาชิ้นที่เปิดให้สาย3)
         if (fee && fee.unitPrice != null && ratesForHalf.length) {
-          const cyc = cycleOfDoc(d);
+          // งวดยังไม่ถูกเปิด -> ใช้ราคาของงวดก่อน ให้ตรงกับที่ recomputeTrip จะคิดจริง (r51)
+          const virt = cycleOfDoc(d) ? null : resolveCycleForDate(db, String(d.documentDate || '')).cycle;
+          const cyc = cycleOfDoc(d) || (virt && prevCycleOf(db, virt)) || null;
           const m = matchRate({ provinceRaw: String(d.provinceRaw || ''), districtRaw: String(d.districtRaw || ''), refDate: String(d.documentDate || '') }, ratesForDoc(d), cyc ? ovFor(cyc.id) : undefined, 'normal');
           if (m.piece?.rateValue != null) {
             fee.halfPiece = round2(m.piece.rateValue / 2);
@@ -1501,75 +1511,64 @@ async function startServer() {
   });
 
   // ===================== CYCLES =====================
+  // 🔑 เปิดงวดใหม่ — "ทางเดียว" ของทั้งระบบ (r51): ปุ่มเปิดรอบ / บันทึกใบแรกของงวด / นำเข้าค่าน้ำมัน
+  //   เหตุจริง 16 ธ.ค.69: งวด ธ.ค.16-31 ถูกเปิดเองตอนบันทึกใบแรก 08:38 ทางนั้นไม่คัดลอกราคาเฉพาะรอบ
+  //   -> เหลือ 6 จาก 776 รายการ ทุกสาขาคิดด้วยราคาหลักเงียบ ๆ (คลองขลุง ชิ้น 4.50 -> 11)
+  // กติกาคัดลอก (เจ้าของกำหนด): จากงวดล่าสุดที่มีอยู่จริงก่อนหน้า ทุกสาขา ทุกรายการ
+  // ลำดับสำคัญ: ราคาต้องเสร็จ "ก่อน" ประกาศงวด ไม่งั้นงวดถัดไปที่เปิดไล่กันจะคัดลอกได้ 0 รายการ (Codex P2)
+  // ทำทีละงวด (คิว): 2 คนบันทึกใบแรกพร้อมกัน ต้องได้งวดเดียว ไม่ใช่งวดซ้ำ
+  // คัดลอก/เขียนไม่สำเร็จ = โยน error ให้ลองใหม่ ห้ามเปิดงวดที่ราคาไม่ครบ
+  type OpenedCycle = { cycle: BillingCycle; created: boolean; copiedOverrides: number; copiedFrom: string | null; autoDeductions: number };
+  let cycleQueue: Promise<unknown> = Promise.resolve();
+  function openCycle(db: DatabaseState, want: BillingCycle): Promise<OpenedCycle> {
+    const run = cycleQueue.then(() => openCycleNow(db, want));
+    cycleQueue = run.catch(() => { /* ผู้เรียกได้ error เอง — คิวต้องเดินต่อ */ });
+    return run;
+  }
+  // รอให้งวดที่กำลังเปิดเขียนเสร็จก่อน — ไม่งั้นใบของคนที่สองเข้างวดที่ยังเขียนไม่สำเร็จ แล้วงวดถูกถอน = ใบไม่อยู่งวดไหนเลย
+  async function cyclesSettled(): Promise<void> {
+    let q: Promise<unknown>;
+    do { q = cycleQueue; await q; } while (q !== cycleQueue);
+  }
+  async function openCycleNow(db: DatabaseState, want: BillingCycle): Promise<OpenedCycle> {
+    const exists = db.cycles.find((c) => c.year === want.year && c.month === want.month && c.half === want.half);
+    if (exists) return { cycle: exists, created: false, copiedOverrides: 0, copiedFrom: null, autoDeductions: 0 };
+    const prev = prevCycleOf(db, want);
+    const liveRates = new Set(db.rateMasters.map((r) => r.id)); // ไม่คัดลอกรายการกำพร้าต่อไปเรื่อย ๆ
+    const copies: RateOverride[] = !prev ? [] : db.rateOverrides
+      .filter((o) => o.cycleId === prev.id && liveRates.has(o.rateMasterId))
+      .map((o) => ({ id: generateId('rov'), branchId: o.branchId, cycleId: want.id, rateMasterId: o.rateMasterId, price: o.price, pieceThreshold: o.pieceThreshold ?? null }));
+    const undo = () => {
+      const ids = new Set(copies.map((c) => c.id));
+      db.rateOverrides = db.rateOverrides.filter((o) => !ids.has(o.id));
+      db.cycles = db.cycles.filter((c) => c.id !== want.id);
+    };
+    try {
+      for (const c of copies) db.rateOverrides.push(c);
+      if (copies.length) await saveRecords('rateOverrides', copies);
+      db.cycles.push(want);
+      await flushCollection('cycles'); // เขียนเฉพาะ node ที่แก้
+    } catch (e: any) {
+      undo();
+      if (copies.length) await removeRecords('rateOverrides', copies.map((c) => c.id)).catch(() => { /* เหลือเป็นขยะที่ไม่มีงวด ไม่กระทบเงิน */ });
+      throw new Error(`เปิดรอบ "${want.name}" ไม่สำเร็จ (คัดลอกราคาเฉพาะรอบไม่ครบ) — ลองใหม่อีกครั้ง: ${e.message}`);
+    }
+    // สัญญาผ่อนหัก: สร้างแถวหักของรอบใหม่ — พลาดไม่ทำให้เปิดรอบล้ม (เรียกซ้ำได้ตอนตั้ง/แก้สัญญา)
+    let autoDeductions = 0;
+    try { autoDeductions = await reconcileAllPlans(db); }
+    catch (e: any) { console.error('[cycles] สร้างแถวสัญญาผ่อนหักไม่สำเร็จ:', e.message); }
+    console.log(`[cycles] เปิดรอบ "${want.name}" คัดลอกราคาเฉพาะรอบ ${copies.length} รายการจาก "${prev?.name || '-'}"`);
+    return { cycle: want, created: true, copiedOverrides: copies.length, copiedFrom: copies.length ? prev!.name : null, autoDeductions };
+  }
+
   app.post('/api/cycles', async (req, res) => {
     try {
       const { year, month, half } = req.body as { year: number; month: number; half: 'first' | 'second' };
       if (!year || !month || !half) return res.status(400).json({ error: 'ต้องระบุ year, month, half' });
-
       const db = await getDb();
-      const lastDay = new Date(year, month, 0).getDate();
-      const startDate = half === 'first' ? `${year}-${String(month).padStart(2, '0')}-01` : `${year}-${String(month).padStart(2, '0')}-16`;
-      const endDate = half === 'first' ? `${year}-${String(month).padStart(2, '0')}-15` : `${year}-${String(month).padStart(2, '0')}-${lastDay}`;
-      const thaiMonth = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'][month - 1];
-
-      const exists = db.cycles.find((c) => c.year === year && c.month === month && c.half === half);
-      if (exists) return res.status(400).json({ error: 'มีรอบนี้อยู่แล้ว' });
-
-      const newCycle: BillingCycle = {
-        id: generateId('cycle'),
-        name: `${thaiMonth} ${(year + 543) % 100} รอบ ${half === 'first' ? '1-15' : '16-31'}`,
-        year, month, half, startDate, endDate, status: 'open', createdAt: new Date().toISOString(),
-      };
-      // ---- คัดลอก "ราคาเฉพาะรอบ" จากรอบก่อนหน้า 1 รอบ (ทุกสาขา) ----
-      // เดิมขึ้นรอบใหม่แล้วราคาเฉพาะรอบหายหมด ต้องตั้งใหม่ทุกรอบ (สาย3 ~311 รายการ/รอบ)
-      // กติกา (เจ้าของกำหนด): คัดลอกจาก "รอบล่าสุดที่มีอยู่จริง" ก่อนหน้ารอบใหม่
-      //   - ปกติคือรอบติดกัน (ก.ย.1-15 <- ส.ค.16-31)
-      //   - ถ้ารอบติดกันไม่เคยถูกสร้าง ให้ข้ามไปเอารอบเก่าสุดที่มีข้อมูลแทน (ยืนยันแล้ว: ดีกว่าได้ 0 รายการ)
-      //   - คัดลอกทุกรายการ ไม่สนว่าราคาซ้ำกับราคาหลักหรือไม่
-      //
-      // ⚠️ ลำดับสำคัญ: ต้องคัดลอกราคา "ให้เสร็จก่อน" แล้วค่อยประกาศรอบใหม่ (flushCollection('cycles'))
-      // ถ้าประกาศรอบก่อน แล้วมีคนสร้างรอบถัดไปจังหวะนั้นพอดี รอบใหม่จะมองเห็นรอบนี้เป็น "รอบก่อนหน้า"
-      // ทั้งที่ยังไม่มีราคาเลย -> คัดลอกได้ 0 รายการ แล้วราคาหายเงียบๆ (Codex P2)
-      let copiedOverrides = 0;
-      let copiedFrom: string | null = null;
-      try {
-        // หา "รอบก่อนหน้า" = รอบที่เรียงตามเวลาแล้วอยู่ติดกันก่อนรอบใหม่ (ข้ามรอบที่ยังไม่มีอยู่จริง)
-        const ord = (c: { year: number; month: number; half: string }) =>
-          c.year * 100 + c.month * 2 + (c.half === 'first' ? 0 : 1);
-        const target = ord(newCycle);
-        const prev = db.cycles
-          .filter((c) => c.id !== newCycle.id && ord(c) < target)
-          .sort((a, b) => ord(b) - ord(a))[0];
-        if (prev) {
-          const src = db.rateOverrides.filter((o) => o.cycleId === prev.id);
-          if (src.length) {
-            const copies: RateOverride[] = src.map((o) => ({
-              id: generateId('rov'), branchId: o.branchId, cycleId: newCycle.id,
-              rateMasterId: o.rateMasterId, price: o.price, pieceThreshold: o.pieceThreshold ?? null,
-            }));
-            for (const c of copies) db.rateOverrides.push(c);
-            await saveRecords('rateOverrides', copies);
-            copiedOverrides = copies.length;
-            copiedFrom = prev.name;
-          }
-        }
-      } catch (e: any) {
-        // คัดลอกพลาดไม่ทำให้สร้างรอบล้มเหลว — รอบยังเปิดได้ แค่ต้องตั้งราคาเอง
-        console.error('[cycles] คัดลอกราคาเฉพาะรอบไม่สำเร็จ:', e.message);
-      }
-
-      // ประกาศรอบใหม่เป็นลำดับสุดท้าย (ราคาพร้อมแล้ว)
-      db.cycles.push(newCycle);
-      // เขียนเฉพาะ node ที่แก้ (เดิม saveDb เขียนทั้ง tree -> Firebase "Write too large" เมื่อ DB โต)
-      await flushCollection('cycles');
-
-      // ---- สัญญาผ่อนหัก: สร้างแถวหักของรอบใหม่ให้ทุกสัญญาที่ยังไม่ครบ ----
-      // ทำหลังประกาศรอบ (reconcile มองเฉพาะรอบที่มีอยู่จริง) พลาดไม่ทำให้เปิดรอบล้ม — เรียกซ้ำได้ตอนตั้ง/แก้สัญญา
-      let autoDeductions = 0;
-      try { autoDeductions = await reconcileAllPlans(db); }
-      catch (e: any) { console.error('[cycles] สร้างแถวสัญญาผ่อนหักไม่สำเร็จ:', e.message); }
-
-      res.status(201).json({ ...newCycle, copiedOverrides, copiedFrom, autoDeductions });
+      const o = await openCycle(db, makeCycle(year, month, half));
+      if (!o.created) return res.status(400).json({ error: 'มีรอบนี้อยู่แล้ว' });
+      res.status(201).json({ ...o.cycle, copiedOverrides: o.copiedOverrides, copiedFrom: o.copiedFrom, autoDeductions: o.autoDeductions });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -2510,6 +2509,8 @@ async function startServer() {
     // ต่ำกว่าขั้นต่ำ: ทีมมักเติมยอดให้ถึงขั้นต่ำเองตอนตรวจ (เคสจริง JB0826051322: 37 → 190) ห้ามดึงกลับเอง
     if (newWarn) review(/ต่ำกว่าขั้นต่ำ/.test(newWarn) ? `จัสทรานมี ${m.diff.nowQty} ต่ำกว่าขั้นต่ำของสาขา — ดูว่าทีมเติมให้ถึงขั้นต่ำไว้ หรือจัสทรานลดจริง` : newWarn);
     if (!(next.tripAmount > 0)) review('คำนวณแล้วค่าเที่ยวเป็น 0 — ตรวจราคาก่อน');
+    const clash = next.warnings.find(isConflictWarning);
+    if (clash) review(clash); // ราคาชนกัน: ใบเดิมอาจมีคำเตือนนี้อยู่แล้ว จึงไม่ติดเงื่อนไข newWarn
     // ใบที่บันทึกก่อน r49 (หรือตอนบันทึกยังไม่มีไฟล์จัสทราน): ไม่รู้ว่าที่ต่างเพราะจัสทรานแก้ หรือทีมแก้เอง -> ไม่เดา
     if (!t.jastranSeen) review('ใบเก่า ไม่มีข้อมูลจัสทรานตอนบันทึก — แยกไม่ได้ว่าใครแก้ ตรวจแล้วกดอัปเดต');
     if (Math.abs(base.tripAmount - t.tripAmount) > 0.05) review(`ราคาของใบนี้เปลี่ยนจากตอนบันทึก (${t.tripAmount} → ${base.tripAmount}) — ต่างมากกว่าแค่จำนวน`);
@@ -2675,15 +2676,69 @@ async function startServer() {
   masterRoutes<DeductionEntry>('deductions', 'deductions', 'ded');
 
   // ===================== RATE MASTER (มีประวัติราคา) =====================
+  // ปลายทางในใบจริงของสาขา (ใช้จับชื่ออำเภอที่น่าจะสะกดผิด)
+  const seenDestinations = (db: DatabaseState, branchId: string) => {
+    const out: { provinceRaw: string; districtRaw: string }[] = [];
+    for (const t of db.tripDocuments) {
+      if (t.branchId !== branchId) continue;
+      for (const rc of t.receipts || []) out.push({ provinceRaw: rc.provinceRaw || t.provinceRaw || '', districtRaw: rc.districtRaw || t.districtRaw || '' });
+    }
+    return out;
+  };
+  // 🔒 ด่านก่อนเพิ่ม/แก้แถวราคา (r51): ชื่อน่าจะสะกดผิด / ซ้ำกับแถวที่มีอยู่ -> ยังไม่บันทึก ให้คนเลือกก่อน
+  //   old = แถวก่อนแก้ (PUT) -> ตรวจเฉพาะสิ่งที่การแก้นี้ทำให้เกิดใหม่ ไม่งั้นแก้ราคาของแถวที่ซ้ำอยู่เดิมไม่ได้
+  const nameIssueReply = (issue: RateNameIssue) => ({ error: `"${issue.name}" จ.${issue.province} ไม่เคยพบในใบจริง หมายถึง "${issue.suggest[0]}" หรือเปล่า?`, nameIssue: issue });
+  const bangkokToday = () => new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const expiredOn = (r: RateMaster, day: string) => !!r.effectiveTo && String(r.effectiveTo).slice(0, 10) < day;
+  // เพิ่มราคาใหม่แทนแถวที่หมดอายุไปแล้ว -> ให้เริ่มวันถัดจากวันหมดอายุ ไม่ให้ซ้อนกับประวัติ (งวดเก่าคิดราคาเดิม)
+  const startAfterExpired = (row: RateMaster, others: RateMaster[], day: string): string => {
+    const key = rateRowKey(row);
+    const last = others.filter((x) => x.branchId === row.branchId && x.status !== 'inactive' && expiredOn(x, day) && x.priceType === row.priceType && rateRowKey(x) === key)
+      .map((x) => String(x.effectiveTo).slice(0, 10)).sort().pop();
+    const start = row.effectiveFrom || '2020-01-01';
+    if (!last || last < start) return start;
+    const t = new Date(`${last}T00:00:00Z`);
+    if (isNaN(t.getTime())) return start;
+    t.setUTCDate(t.getUTCDate() + 1);
+    return t.toISOString().slice(0, 10);
+  };
+  const checkRateRow = (db: DatabaseState, row: RateMaster, others: RateMaster[], old: RateMaster | null, confirmName: boolean): Record<string, any> | null => {
+    // วันที่ต้องมีจริง (การเทียบช่วงวันใช้การเทียบตัวอักษร) — ตรวจเฉพาะที่เพิ่ง/กำลังเปลี่ยน ข้อมูลเก่าไม่ถูกบล็อก
+    const realDay = (d: any) => {
+      if (d == null || d === '') return true;
+      const t = /^\d{4}-\d{2}-\d{2}$/.test(String(d)) ? new Date(`${d}T00:00:00Z`) : new Date(NaN);
+      return !isNaN(t.getTime()) && t.toISOString().slice(0, 10) === d;
+    };
+    if (!old || old.effectiveFrom !== row.effectiveFrom || (old.effectiveTo ?? null) !== (row.effectiveTo ?? null)) {
+      if (!realDay(row.effectiveFrom) || !realDay(row.effectiveTo)) return { error: 'วันที่เริ่มใช้/สิ้นสุดไม่ถูกต้อง (ต้องเป็น ค.ศ. แบบ YYYY-MM-DD)' };
+      if (row.effectiveFrom && row.effectiveTo && row.effectiveTo < row.effectiveFrom) return { error: 'วันสิ้นสุดอยู่ก่อนวันเริ่มใช้' };
+    }
+    if (row.status === 'inactive') return null;
+    const renamed = !old || old.districtName !== row.districtName || old.provinceName !== row.provinceName;
+    if (renamed && !confirmName) {
+      const issue = rateImportNameWarnings([row], [], seenDestinations(db, row.branchId)).nameIssues[0];
+      if (issue) return nameIssueReply(issue);
+    }
+    const day = bangkokToday(); // แถวที่หมดอายุแล้ว = ประวัติ ไม่นับว่าซ้ำ
+    const twin = (r: RateMaster, x: RateMaster) => x.id !== r.id && x.branchId === r.branchId && x.status !== 'inactive' && !expiredOn(x, day) && datesOverlap(x, r) && rateRowKey(x) === rateRowKey(r);
+    const dup = others.find((x) => twin(row, x) && !(old && old.status !== 'inactive' && twin(old, x)));
+    if (dup) return { error: `มีราคา ${rateLabel(dup)} อยู่แล้ว (${dup.price} เริ่มใช้ ${dup.effectiveFrom || '-'}) — ให้แก้ราคาที่แถวเดิม ไม่ต้องเพิ่มแถวใหม่`, duplicateOf: dup.id };
+    return null;
+  };
+
   app.post('/api/rate-masters', requireRateEditor, async (req, res) => {
     try {
       const db = await getDb();
+      const { confirmName, ...body } = req.body || {};
       const item: RateMaster = {
-        ...req.body,
+        ...body,
         id: generateId('rate'),
-        createdBy: req.body.createdBy || 'user',
+        createdBy: body.createdBy || 'user',
         createdAt: new Date().toISOString(),
       };
+      item.effectiveFrom = startAfterExpired(item, db.rateMasters, bangkokToday());
+      const stop = checkRateRow(db, item, db.rateMasters, null, confirmName === true);
+      if (stop) return res.status(409).json(stop);
       db.rateMasters.push(item);
       await saveRecord('rateMasters', item); // เขียนแค่ record เดียว (ไม่เขียนทั้ง DB)
       res.status(201).json(item);
@@ -2704,9 +2759,24 @@ async function startServer() {
       // guard เพดานหลวม: ไฟล์เทมเพลตจริง ~ไม่กี่ร้อยแถว; เกิน 5,000 = ไฟล์ผิด/parse เพี้ยน ไม่ใช่งานจริง
       if (fuel.length > 5000) return res.status(422).json({ error: `ไฟล์มีรายการมากผิดปกติ (${fuel.length} แถว) — ตรวจว่าเลือกไฟล์เทมเพลตค่าน้ำมันถูกไฟล์ไหม` });
       const db = await getDb();
+      await cyclesSettled();
       let created = 0, skippedDup = 0;
       const closedCycles = new Set<string>();
       const createdCycles = new Set<string>();
+      // เปิดงวดที่ยังไม่มีให้เสร็จก่อน (เรียงเก่า->ใหม่ ราคาจะสืบทอดต่อกันถูก) — เฉพาะงวดของแถวที่จะบันทึกจริง
+      {
+        const oldRefs = new Set(db.fuelEntries.filter((f) => f.branchId === branchId).map((f) => (f.refNo || '').trim()).filter(Boolean));
+        const need = new Map<string, BillingCycle>();
+        for (const f of fuel) {
+          if (oldRefs.has((f.refNo || '').trim())) continue;
+          const rv = resolveCycleForDate(db, f.date);
+          if (rv.created && rv.cycle && !need.has(rv.cycle.startDate)) need.set(rv.cycle.startDate, rv.cycle);
+        }
+        for (const c of [...need.values()].sort((a, b) => (a.startDate < b.startDate ? -1 : 1))) {
+          const o = await openCycle(db, c);
+          if (o.created) createdCycles.add(`${o.cycle.name}${o.copiedOverrides ? ` (คัดลอกราคาเฉพาะรอบ ${o.copiedOverrides} รายการจาก "${o.copiedFrom}")` : ''}`);
+        }
+      }
       const createdEntries: FuelEntry[] = [];
       // นับว่าใบไปเข้ารอบไหนบ้าง — ไฟล์เทมเพลตปกติควรเป็นรอบเดียว; แตกหลายรอบ = วันที่ในไฟล์
       // น่าจะพิมพ์ผิด (เคสจริง: ใบ 3242 พิมพ์ 17/6 แทน 17/7 -> เข้ารอบ มิ.ย. เงียบๆ ยอดรอบขาด 1,000)
@@ -2722,7 +2792,7 @@ async function startServer() {
       const thDate = (iso: string) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || ''); return m ? `${+m[3]}/${+m[2]}/${m[1]}` : iso; };
       const cycName = (id: string) => db.cycles.find((c) => c.id === id)?.name || '-';
       for (const f of fuel) {
-        const rv = resolveCycleForDate(db, f.date, true);
+        const rv = resolveCycleForDate(db, f.date);
         if (rv.invalid || !rv.cycle) continue;
         if (rv.closed) { closedCycles.add(rv.cycle.name); continue; }
         const rn = (f.refNo || '').trim();
@@ -2735,8 +2805,8 @@ async function startServer() {
             : `${mine} ซ้ำกับแถวก่อนหน้าในไฟล์เดียวกัน: ${inFileRef.get(rn) || '-'}`);
           continue;
         }
+        if (rv.created) throw new Error(`เปิดงวดของวันที่ ${thDate(f.date)} ไม่สำเร็จ ลองนำเข้าใหม่`); // ปกติเปิดไว้ครบแล้วด้านบน
         if (rn) { seenRef.add(rn); inFileRef.set(rn, `${f.plateNo} ${thDate(f.date)} ${Number(f.amount).toLocaleString('th-TH')} บาท`); }
-        if (rv.created) createdCycles.add(rv.cycle.name);
         const entry: FuelEntry = { id: generateId('fuel'), branchId, cycleId: rv.cycle.id, plateNo: f.plateNo, refNo: f.refNo, date: f.date, amount: f.amount };
         db.fuelEntries.push(entry);
         createdEntries.push(entry);
@@ -2746,7 +2816,6 @@ async function startServer() {
         perCycle.set(rv.cycle.id, pc);
       }
       await saveRecords('fuelEntries', createdEntries);
-      if (createdCycles.size) await flushCollection('cycles');
       // ---- รายงานแบบมีระดับ (ok/info/warn/error) ให้หน้าจอจัดสี — เจ้าของสั่ง 19 ก.ย.69 ----
       //   summary (ข้อความล้วน) ยังส่งไปด้วย ให้ client เก่า/สคริปต์ที่อ่านอยู่ไม่พัง
       type Level = 'ok' | 'info' | 'warn' | 'error';
@@ -2789,6 +2858,8 @@ async function startServer() {
   app.post('/api/import-rates', requireRateEditor, async (req, res) => {
     try {
       const { branchId, fileBase64, cycleId } = req.body as { branchId: string; fileBase64: string; cycleId?: string };
+      // ชื่ออำเภอที่คนเลือกแล้ว: key -> ชื่อที่ถูก ('' = ยืนยันว่าใช้ชื่อตามไฟล์)
+      const nameFixes: Record<string, string> = req.body?.nameFixes && typeof req.body.nameFixes === 'object' ? req.body.nameFixes : {};
       const dryRun = req.query.dryRun === '1' || req.query.dryRun === 'true' || req.body?.dryRun === true;
       if (!branchId) return res.status(400).json({ error: 'ต้องระบุสาขา' });
       if (!fileBase64) return res.status(400).json({ error: 'ต้องส่งไฟล์ Excel' });
@@ -2811,16 +2882,36 @@ async function startServer() {
       if (rates.length > 5000) return res.status(422).json({ error: `ไฟล์มีราคามากผิดปกติ (${rates.length} แถว) — ตรวจว่าเลือกไฟล์ตารางราคาถูกไฟล์ไหม` });
 
       const db = await getDb();
+      // 🔒 ชื่ออำเภอที่น่าจะสะกดผิด (r51): แก้ตามที่คนเลือกก่อน แล้วค่อยเทียบกับราคาเดิม
+      //   เดิมแค่เตือนแล้วกดผ่านได้ -> "ตะพานพิน" กลับมา 2 งวดติด จ่ายเกิน 1,294.92 บาท (พ.ย.16-31, ธ.ค.1-15)
+      const seenDest = seenDestinations(db, branchId);
+      const activeNow = db.rateMasters.filter((r) => r.branchId === branchId && r.status !== 'inactive');
+      const nameCheck = (rows: any[]) => {
+        const w = rateImportNameWarnings(rows, activeNow, seenDest);
+        // ตัดออกเฉพาะชื่อที่คน "ยืนยันว่าใช้ตามที่พิมพ์" ('') — ค่าอื่นที่ระบบไม่ได้แนะนำ ถือว่ายังไม่ได้เลือก (ติดด่าน 422)
+        const keptAsTyped = (key: string) => nameFixes[key] === '';
+        return { ...w, nameIssues: w.nameIssues.filter((x) => !keptAsTyped(x.key)) };
+      };
+      {
+        const issues = new Map(nameCheck(rates as any[]).nameIssues.map((x) => [x.key, x]));
+        for (const r of rates as any[]) {
+          for (const x of issues.values()) {
+            const pick = String(nameFixes[x.key] || '').trim();
+            if (!pick || !x.suggest.includes(pick) || cleanProvince(r.provinceName) !== cleanProvince(x.province)) continue; // รับเฉพาะชื่อที่ระบบแนะนำ
+            const parts = String(r.districtName || '').split('+');
+            const bad = parts.filter((p) => cleanDistrict(p) === x.name).map((p) => p.trim());
+            if (!bad.length) continue;
+            r.districtName = parts.map((p) => (cleanDistrict(p) === x.name ? pick : p.trim())).join('+');
+            for (const b of bad) r.destinationName = String(r.destinationName || '').replace(b, pick);
+          }
+        }
+      }
       // กุญแจจับคู่ "ราคาเดียวกัน" — ต้องระบุเงื่อนไขให้ครบ ไม่งั้นราคาคนละเงื่อนไขจะทับกัน
       // *ไม่* รวมวันที่มีผล (effectiveFrom/To) เพราะไฟล์นำเข้าไม่มีคอลัมน์วันที่ (parser ตั้ง 2020-01-01 เสมอ)
       // ถ้าเอาวันที่มาเป็นกุญแจ ราคาที่ขึ้นรอบใหม่ (เช่น นครสวรรค์ effectiveFrom=2026-05-01) จะไม่ match
       // แล้วกลายเป็น "สร้างใหม่" ทั้งหมด = ราคาซ้ำซ้อนเต็ม DB และคิดเงินผิด
-      const norm = (v: any) => String(v ?? '').trim().toLowerCase().replace(/\s+/g, '');
-      const keyOf = (r: any) => [
-        norm(r.provinceName), norm(r.districtName), r.productCategory || 'normal', r.priceType,
-        norm(r.rateGroup), norm(r.receiverKeyword), norm(r.senderKeyword), norm(r.productKeyword),
-        r.minQty ?? '', r.maxQty ?? '',
-      ].join('|');
+      // r51: ใช้กุญแจกลาง — "อ.หล่มสัก" = "หล่มสัก", "เมืองพะเยา" = "เมือง", ชุดอำเภอไม่สนลำดับ
+      const keyOf = rateRowKey as (r: any) => string;
 
       // เทียบเฉพาะราคาที่ "ใช้งานอยู่ ณ วันนี้" — ราคาเก่าที่หมดอายุแล้วต้องคงไว้เป็นประวัติ ห้ามถูกทับ
       //
@@ -2836,12 +2927,13 @@ async function startServer() {
       const all = db.rateMasters.filter((r) => r.branchId === branchId);
       const mine = all.filter((r) => r.status !== 'inactive' && inEffect(r));
       const expiredCount = all.length - mine.length;
-      // ถ้ามีหลายแถวที่กุญแจเดียวกัน แปลว่าแยกจากกันไม่ได้ด้วยข้อมูลในไฟล์ -> ไม่แตะ กันอัปเดตผิดตัว
-      const byKey = new Map<string, RateMaster>();
-      const ambiguous = new Set<string>();
+      // หลายแถวที่กุญแจเดียวกัน = ปลายทางเดียวกันทุกเงื่อนไข -> อัปเดต "ทุกแถว" ให้เท่าไฟล์ (r51)
+      //   เดิมข้าม + เตือน ทำให้สาย3 21 ปลายทางไม่เคยได้ราคาใหม่เลย และแถวคู่ราคาไม่เท่ากันค้างตลอด
+      const byKey = new Map<string, RateMaster[]>();
       for (const r of mine) {
         const k = keyOf(r);
-        if (byKey.has(k)) ambiguous.add(k); else byKey.set(k, r);
+        if (!byKey.has(k)) byKey.set(k, []);
+        byKey.get(k)!.push(r);
       }
 
       const label = (r: any) => `${r.districtName || 'ทั้งจังหวัด'} จ.${r.provinceName}` +
@@ -2909,18 +3001,25 @@ async function startServer() {
       const newRowFrom = (r: any) => (cycForDate?.startDate) || r.effectiveFrom || '2020-01-01';
 
       const created: any[] = [], updated: any[] = [], same: any[] = [];
-      const seenKeys = new Set<string>();
+      const thrOf = (x: any) => (x.pieceThreshold == null || x.pieceThreshold === '' ? null : Number(x.pieceThreshold));
+      const seenKeys = new Map<string, any>();
       const dupInFile: string[] = [];
-      const ambiguousRows: string[] = [];
+      const conflictInFile: string[] = []; // ปลายทางเดียวกัน 2 แถวในไฟล์ ราคาไม่เท่ากัน = ตัดสินแทนไม่ได้
+      let twinRows = 0;
       const cappedRows: string[] = [];
       const blockedByFuture: string[] = [];
       for (const r of rates) {
         const k = keyOf(r);
-        if (seenKeys.has(k)) { dupInFile.push(label(r)); continue; } // แถวซ้ำในไฟล์เอง -> ใช้ตัวแรก
-        seenKeys.add(k);
-        if (ambiguous.has(k)) { ambiguousRows.push(label(r)); continue; } // ซ้ำในระบบ -> ข้าม ให้แก้มือ
-        const old = byKey.get(k);
-        if (!old) {
+        const first = seenKeys.get(k);
+        if (first) { // แถวซ้ำในไฟล์เอง: ราคาเท่ากัน -> ใช้ตัวแรก · ไม่เท่ากัน -> ห้ามนำเข้า
+          if (Number(first.price) !== Number(r.price) || thrOf(first) !== thrOf(r)) conflictInFile.push(`${label(first)} ${first.price} กับ ${label(r)} ${r.price}`);
+          else dupInFile.push(label(r));
+          continue;
+        }
+        seenKeys.set(k, r);
+        const olds = byKey.get(k) || [];
+        if (olds.length > 1) twinRows += olds.length - 1;
+        if (!olds.length) {
           const futs = futureRows.get(k) || [];
           let capTo: string | null = null;
           // แถวล่วงหน้าที่เริ่ม "ภายในรอบนี้" -> ต้องล็อกราคาในไฟล์ให้แถวนั้นด้วย (เขียน override รอบนี้)
@@ -2939,28 +3038,23 @@ async function startServer() {
           continue;
         }
         // จุดตัดชิ้นไม่อยู่ในกุญแจ (แก้จุดตัด = แก้ราคาเดิม ไม่ใช่สร้างใหม่) จึงต้องเทียบตรงนี้ด้วย
-        const thrOf = (x: any) => (x.pieceThreshold == null || x.pieceThreshold === '' ? null : Number(x.pieceThreshold));
+        for (const old of olds) {
+        const lb = olds.length > 1 ? `${label(r)} แถว "${old.districtName}"` : label(r);
         // โหมดรอบ: เทียบกับ "ราคาที่รอบนี้คิดจริง" (override ถ้ามี) ไม่ใช่ราคา Master
         const cur = cyc ? effPrice(old) : { price: Number(old.price), pieceThreshold: thrOf(old) };
         const oldThr = cyc ? (cur.pieceThreshold == null ? null : Number(cur.pieceThreshold)) : thrOf(old);
         const newThr = thrOf(r);
         if (Number(cur.price) !== Number(r.price) || oldThr !== newThr) {
-          updated.push({ key: k, row: r, old, label: label(r), oldPrice: cur.price, newPrice: r.price,
+          updated.push({ key: k, row: r, old, label: lb, oldPrice: cur.price, newPrice: r.price,
             oldThreshold: oldThr, newThreshold: newThr });
-        } else same.push({ key: k, label: label(r), old, row: r, newThreshold: newThr });
+        } else same.push({ key: k, label: lb, old, row: r, newThreshold: newThr });
+        }
       }
       // ราคาที่ระบบมีแต่ไม่มีในไฟล์ — รายงานให้เห็น แต่ "ไม่แตะ" ตามที่เจ้าของกำหนด
-      // ไม่นับกลุ่มที่กุญแจซ้ำ (ambiguous) ซ้ำเข้ามาอีก เพราะรายงานแยกไว้แล้ว ไม่งั้นผู้ใช้เห็นตัวเลขซ้ำซ้อน
       const missing = mine
-        .filter((r) => !seenKeys.has(keyOf(r)) && !ambiguous.has(keyOf(r)))
+        .filter((r) => !seenKeys.has(keyOf(r)))
         .map((r) => ({ label: label(r), price: r.price }));
-      // ด่านเตือนชื่ออำเภอ (เตือนเท่านั้น) — ชื่อที่ใบจริงไม่เคยมี (สะกดผิด) + แถวซ้อนกับแถวเดิมที่เขียนต่างกันเล็กน้อย
-      const seenDest: { provinceRaw: string; districtRaw: string }[] = [];
-      for (const t of db.tripDocuments) {
-        if (t.branchId !== branchId) continue;
-        for (const rc of t.receipts || []) seenDest.push({ provinceRaw: rc.provinceRaw || t.provinceRaw || '', districtRaw: rc.districtRaw || t.districtRaw || '' });
-      }
-      const nameWarn = rateImportNameWarnings(rates as any, mine, seenDest);
+      const nameWarn = nameCheck(rates);
 
       const preview = {
         branchId,
@@ -2975,8 +3069,10 @@ async function startServer() {
           oldThreshold: u.oldThreshold, newThreshold: u.newThreshold })),
         missing: missing.slice(0, 100),
         duplicateInFile: dupInFile.slice(0, 50),
-        ambiguousCount: ambiguousRows.length,
-        ambiguous: ambiguousRows.slice(0, 50),
+        twinRows,
+        conflictInFileCount: conflictInFile.length,
+        conflictInFile: conflictInFile.slice(0, 50),
+        nameIssues: nameWarn.nameIssues,
         expiredCount,
         unknownNameCount: nameWarn.unknownName.length,
         unknownNames: nameWarn.unknownName.slice(0, 50),
@@ -2987,7 +3083,7 @@ async function startServer() {
           ...(nameWarn.unknownName.length ? [`⚠️ ชื่ออำเภอที่ไม่เคยพบในใบจริง ${nameWarn.unknownName.length} รายการ — อาจสะกดผิด ใบจริงจะไม่ได้ราคานี้: ${nameWarn.unknownName.slice(0, 5).join(' · ')}${nameWarn.unknownName.length > 5 ? ' ...' : ''}`] : []),
           ...(nameWarn.nearDuplicate.length ? [`⚠️ แถวซ้อนกับแถวเดิมที่ชื่อเขียนต่างกันเล็กน้อย ${nameWarn.nearDuplicate.length} รายการ — ระบบอาจหยิบแถวเก่า: ${nameWarn.nearDuplicate.slice(0, 5).join(' · ')}${nameWarn.nearDuplicate.length > 5 ? ' ...' : ''}`] : []),
           ...(dupInFile.length ? [`⚠️ ในไฟล์มีแถวซ้ำกันเอง ${dupInFile.length} แถว — ใช้แถวแรก`] : []),
-          ...(ambiguousRows.length ? [`⚠️ ข้าม ${ambiguousRows.length} แถว: ในระบบมีราคาเงื่อนไขเหมือนกันหลายรายการ แยกไม่ออกว่าจะอัปเดตตัวไหน — แก้ในหน้า Master โดยตรง (${ambiguousRows.slice(0, 3).join(', ')}${ambiguousRows.length > 3 ? ' ...' : ''})`] : []),
+          ...(twinRows ? [`ℹ️ ในระบบมีแถวชื่อเดียวกันเกิน 1 แถว — อัปเดตให้ราคาเท่ากันทุกแถวแล้ว (แถวซ้ำ ${twinRows} แถว ควรปิดให้เหลือแถวเดียว)`] : []),
           ...(cappedRows.length ? [`ℹ️ ราคาใหม่ ${cappedRows.length} แถวมีราคาเดิมที่ตั้งวันมีผลล่วงหน้าไว้แล้ว — ตั้งให้ใช้ถึงวันก่อนราคาเดิมเริ่ม กันราคาซ้อนกัน หลังวันนั้นระบบใช้ราคาที่ตั้งล่วงหน้า (${cappedRows.slice(0, 3).join(', ')}${cappedRows.length > 3 ? ' ...' : ''})`] : []),
           ...(blockedByFuture.length ? [`⚠️ ข้าม ${blockedByFuture.length} แถว: มีราคาตั้งล่วงหน้าเริ่มก่อนหรือพร้อมวันเริ่มของแถวใหม่ — แก้ในหน้า Master โดยตรง (${blockedByFuture.slice(0, 3).join(', ')}${blockedByFuture.length > 3 ? ' ...' : ''})`] : []),
           ...(expiredCount ? [`ℹ️ ไม่นับราคาที่หมดอายุ/ปิดใช้แล้ว ${expiredCount} รายการ — คงไว้เป็นประวัติ`] : []),
@@ -2995,6 +3091,13 @@ async function startServer() {
         ],
       };
       if (dryRun) return res.json({ dryRun: true, ...preview });
+      // ด่านก่อนเขียนจริง (หน้าจอให้เลือกแล้ว แต่กันหน้าเก่าที่เปิดค้าง/ยิง API ตรง)
+      if (nameWarn.nameIssues.length) {
+        return res.status(422).json({ error: `ชื่ออำเภอน่าจะสะกดผิด ${nameWarn.nameIssues.length} ชื่อ ต้องเลือกชื่อที่ถูกก่อนนำเข้า: ${nameWarn.unknownName.slice(0, 3).join(' · ')} (ถ้าไม่เห็นหน้าต่างให้เลือก กด Ctrl+F5 แล้วนำเข้าใหม่)`, nameIssues: nameWarn.nameIssues });
+      }
+      if (conflictInFile.length) {
+        return res.status(422).json({ error: `ในไฟล์มีปลายทางเดียวกันแต่ราคาไม่เท่ากัน ${conflictInFile.length} คู่ — แก้ไฟล์ให้เหลือราคาเดียวก่อน: ${conflictInFile.slice(0, 3).join(' · ')}` });
+      }
 
       // ---- เขียนจริง: เพิ่มของใหม่ + อัปเดตที่ราคาเปลี่ยน (พร้อมบันทึกประวัติ) ----
       const now = new Date().toISOString();
@@ -3003,6 +3106,8 @@ async function startServer() {
         effectiveFrom: c.row.effectiveFrom || '2020-01-01', effectiveTo: c.capTo ?? c.row.effectiveTo ?? null,
         createdBy: 'import', createdAt: now,
       } as RateMaster));
+      // ราคาใหม่แทนแถวที่หมดอายุไปแล้ว -> เริ่มวันถัดไป ไม่ให้ซ้อนกับประวัติของงวดเก่า (โหมดรอบตั้งวันเริ่ม = วันแรกของรอบด้านล่าง)
+      for (const r of newRows) r.effectiveFrom = startAfterExpired(r, all, today);
       // ---- โหมดรอบ: เขียนลง rateOverrides ของรอบนั้น ไม่แตะราคา Master ----
       // ปลายทางใหม่ที่ยังไม่มีใน Master: เพิ่มเข้า Master ก่อน (เพราะ override ต้องอ้าง rateMasterId)
       //   แล้วค่อยทับด้วย override -> ปลายทางใหม่ใช้งานได้ทันทีในรอบนี้ (ผู้ใช้เลือกทางนี้)
@@ -3123,19 +3228,36 @@ async function startServer() {
   // นำเข้าราคาแบบชุด (เขียน DB ครั้งเดียว) — ใช้ตอน import ตารางราคาทั้งสาขา
   app.post('/api/rate-masters/bulk-create', requireRateEditor, async (req, res) => {
     try {
-      const { rates } = req.body as { rates: Partial<RateMaster>[] };
+      const { rates, confirmName } = req.body as { rates: Partial<RateMaster>[]; confirmName?: boolean };
       if (!Array.isArray(rates) || !rates.length) return res.status(400).json({ error: 'ต้องส่ง rates เป็น array' });
       const db = await getDb();
       const now = new Date().toISOString();
-      const created: RateMaster[] = [];
-      for (const r of rates) {
-        const item = {
-          productCategory: 'normal', effectiveFrom: '2020-01-01', effectiveTo: null, status: 'active',
-          ...r, id: generateId('rate'), createdBy: r.createdBy || 'import', createdAt: now,
-        } as RateMaster;
-        db.rateMasters.push(item);
-        created.push(item);
+      const created: RateMaster[] = rates.map((r) => ({
+        productCategory: 'normal', effectiveFrom: '2020-01-01', effectiveTo: null, status: 'active',
+        ...r, id: generateId('rate'), createdBy: r.createdBy || 'import', createdAt: now,
+      } as RateMaster));
+      // ตรวจทั้งชุดรอบเดียว (ตรวจทีละแถวต้องไล่ใบรับทั้งสาขาใหม่ทุกแถว = server ค้าง) — ไม่ผ่านแถวไหน = ไม่เขียนอะไรเลย
+      if (confirmName !== true) {
+        for (const b of new Set(created.map((r) => r.branchId))) {
+          const issue = rateImportNameWarnings(created.filter((r) => r.branchId === b && r.status !== 'inactive'), [], seenDestinations(db, b)).nameIssues[0];
+          if (issue) return res.status(409).json(nameIssueReply(issue));
+        }
       }
+      const rowsByKey = new Map<string, RateMaster[]>();
+      const bucket = (r: RateMaster) => {
+        const k = `${r.branchId}|${rateRowKey(r)}`;
+        if (!rowsByKey.has(k)) rowsByKey.set(k, []);
+        return rowsByKey.get(k)!;
+      };
+      for (const r of db.rateMasters) bucket(r).push(r);
+      for (const item of created) {
+        const others = bucket(item);
+        item.effectiveFrom = startAfterExpired(item, others, bangkokToday());
+        const stop = checkRateRow(db, item, others, null, true);
+        if (stop) return res.status(409).json(stop);
+        others.push(item);
+      }
+      db.rateMasters.push(...created);
       await saveRecords('rateMasters', created); // multi-path update = 1 round-trip
       res.status(201).json({ success: true, count: rates.length });
     } catch (err: any) {
@@ -3149,6 +3271,9 @@ async function startServer() {
       const idx = db.rateMasters.findIndex((r) => r.id === req.params.id);
       if (idx === -1) return res.status(404).json({ error: 'ไม่พบราคา' });
       const old = db.rateMasters[idx];
+      const { confirmName, ...patch } = req.body || {};
+      const stop = checkRateRow(db, { ...old, ...patch, id: old.id }, db.rateMasters, old, confirmName === true);
+      if (stop) return res.status(409).json(stop);
       // เก็บประวัติถ้าราคาเปลี่ยน
       let hist: RateMasterHistory | null = null;
       if (typeof req.body.price === 'number' && req.body.price !== old.price) {
@@ -3163,7 +3288,7 @@ async function startServer() {
         };
         db.rateMasterHistory.push(hist);
       }
-      db.rateMasters[idx] = { ...old, ...req.body, id: old.id, updatedAt: new Date().toISOString() };
+      db.rateMasters[idx] = { ...old, ...patch, id: old.id, updatedAt: new Date().toISOString() };
       await saveRecord('rateMasters', db.rateMasters[idx]); // เขียนแค่ราคาที่แก้
       if (hist) await saveRecord('rateMasterHistory', hist);
       res.json(db.rateMasters[idx]);
@@ -3353,9 +3478,10 @@ async function startServer() {
         return res.status(422).json({ error: `ใบนี้มีใบรับมากผิดปกติ (${extracted.receipts.length} จุด) — ตรวจไฟล์ว่าถูกต้องไหม` });
       }
       const db = await getDb();
+      await cyclesSettled();
 
       // 📅 เปิดรอบอัตโนมัติ: จัดใบเข้ารอบตาม "วันที่ในใบ" (1-15 / 16-สิ้นเดือน) สร้างรอบให้ถ้ายังไม่มี
-      const resolved = resolveCycleForDate(db, extracted.documentDate, false);
+      const resolved = resolveCycleForDate(db, extracted.documentDate);
       if (resolved.invalid || !resolved.cycle) {
         return res.status(400).json({ error: `วันที่ในใบไม่ถูกต้อง (${extracted.documentDate || 'ว่าง'}) — ระบุรอบอัตโนมัติไม่ได้ กรุณาแก้วันที่ออกให้ถูกต้อง` });
       }
@@ -3536,11 +3662,23 @@ async function startServer() {
       if (missingBox) {
         return res.status(400).json({ error: `ใบรับ ${missingBox.receiptNo}: ต้องกรอกจำนวนกล่องก่อนบันทึก (ผู้ส่งส่งเป็นชิ้น)` });
       }
+      // 🔒 ราคาชนกัน: แถวชื่อเดียวกันราคาไม่เท่ากัน -> ห้ามบันทึกจนกว่า admin เลือกราคาที่ถูก (r51)
+      const clash = trip.warnings.filter(isConflictWarning);
+      if (clash.length) return res.status(422).json({ error: clash[0], rateConflict: true });
+      // ใบแรกของงวด -> เปิดงวดจริงตอนนี้ (หลัง validate ครบ กันงวดเปล่า) พร้อมคัดลอกราคาเฉพาะรอบ
+      let savedCycle = cycle, copiedOverrides = 0;
+      if (resolved.created) {
+        const o = await openCycle(db, cycle);
+        savedCycle = o.cycle; copiedOverrides = o.copiedOverrides;
+        if (savedCycle.status === 'closed') return res.status(400).json({ error: `รอบ "${savedCycle.name}" ถูกปิดอยู่ — ต้องให้ HQ เปิดรอบก่อนจึงบันทึกได้` });
+        trip.cycleId = savedCycle.id;
+        // ระหว่างรอเปิดงวด อาจมีคนบันทึกเลขใบเดียวกันเข้ามาก่อน -> เช็คซ้ำอีกครั้ง
+        const late = docNo && db.tripDocuments.find((t) => (t.documentNo || '').trim() === docNo && !dupsToRemove.some((d) => d.id === t.id));
+        if (late) return res.status(409).json({ error: `เลขใบกระจาย ${docNo} เพิ่งถูกบันทึกไปแล้ว (ห้ามบันทึกซ้ำ)` });
+      }
       // ✅ ผ่านทุก validation แล้ว -> ค่อยลบใบเดิม (overwrite) กันข้อมูลหายเมื่อ validate ล้มเหลว
       const removedDupIds = dupsToRemove.map((d) => d.id);
       if (removedDupIds.length) db.tripDocuments = db.tripDocuments.filter((t) => !removedDupIds.includes(t.id));
-      // ถ้าเป็นรอบใหม่ ค่อยเพิ่มลงระบบตอนนี้ (กันสร้างรอบเปล่าเวลาบันทึกไม่ผ่าน)
-      if (resolved.created) db.cycles.push(cycle);
       trip.isVerified = true;
       // ทับใบเดิม (เช่น ปรับตามจัสทราน) -> พกประวัติการปรับเดิมมาด้วย + จดครั้งนี้
       if (dupsToRemove.length) {
@@ -3554,7 +3692,6 @@ async function startServer() {
       // ดีกว่าลบก่อน-เขียนไม่ทัน = ข้อมูลหายถาวร
       await saveRecord('tripDocuments', trip);           // เขียนใบใหม่ก่อน
       for (const id of removedDupIds) if (id !== trip.id) await removeRecord('tripDocuments', id); // แล้วลบเก่า
-      if (resolved.created) await flushCollection('cycles'); // รอบใหม่ -> เขียน cycles (เล็ก)
       // 🔁 ค่าขนกลับอัตโนมัติ: ใบนี้มีหมายเหตุ "มีค่าขนกลับ" ในจัสทรานไหม (อ่านไฟล์ของวันในใบ) -> บวกให้เลย
       //    พลาดไม่ทำให้การบันทึกใบล้ม (ใบบันทึกไปแล้ว) — ยังกดบวกเองที่หน้าดึงจัสทรานได้
       let _returnFee: any = null;
@@ -3574,7 +3711,7 @@ async function startServer() {
           else if (parseReturnFee(String(jd.remark))) _returnFee = { skip: r.skip };
         }
       } catch (e: any) { console.error('[return-fee:auto] ตอนบันทึกใบ ล้มเหลว:', e.message); }
-      res.status(201).json({ ...trip, _cycle: cycle, _cycleCreated: resolved.created, _overwritten: removedDupIds.length, _returnFee });
+      res.status(201).json({ ...trip, _cycle: savedCycle, _cycleCreated: resolved.created, _copiedOverrides: copiedOverrides, _overwritten: removedDupIds.length, _returnFee });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -3925,7 +4062,9 @@ async function startServer() {
         };
         const nw = recomputeTrip(db, cycle, extracted, t.fileName, t.branchId);
         const delta = round2(nw.tripAmount - t.tripAmount);
-        if (Math.abs(delta) > 0.0001) {
+        // คำเตือน "ราคาชนกัน" ขึ้น/หายไป -> ต้องอัปเดตใบด้วยแม้ยอดเท่าเดิม ไม่งั้นแถบแดงค้างบนใบทั้งที่เลือกราคาแล้ว
+        const flagged = (x: TripDocument) => (x.warnings || []).some(isConflictWarning);
+        if (Math.abs(delta) > 0.0001 || flagged(nw) !== flagged(t)) {
           affected.push({ docNo: t.documentNo, plate: t.plateNo, old: t.tripAmount, new: nw.tripAmount, delta });
         }
       }
@@ -3947,7 +4086,7 @@ async function startServer() {
       };
       const db = await getDb();
       // คำนวณตามรอบของ "วันที่ในใบ" (ไม่เซฟรอบ) — ถ้าวันที่ไม่ถูกต้อง fallback ใช้รอบที่เลือก
-      const resolved = resolveCycleForDate(db, extracted.documentDate, false);
+      const resolved = resolveCycleForDate(db, extracted.documentDate);
       const cycle = resolved.cycle || db.cycles.find((c) => c.id === cycleId);
       if (!cycle) return res.status(404).json({ error: 'ระบุรอบไม่ได้ — ตรวจสอบวันที่ในใบ' });
       const preview = recomputeTrip(db, cycle, extracted, fileName || 'manual.pdf', branchId || '');

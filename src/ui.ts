@@ -80,6 +80,37 @@ export async function confirmAction(opts: {
   return res.isConfirmed;
 }
 
+// เลือกชื่ออำเภอที่ถูก เมื่อชื่อที่พิมพ์น่าจะสะกดผิด (r51) — ต้องเลือกครบทุกชื่อ ไม่มีค่าเริ่มต้น
+//   คืน { key: ชื่อที่ถูก } · '' = ยืนยันว่าใช้ชื่อตามที่พิมพ์ · null = ยกเลิก
+export async function pickDistrictNames(issues: { key: string; province: string; name: string; suggest: string[] }[]): Promise<Record<string, string> | null> {
+  const css = 'width:100%;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:10px;padding:8px 10px;font-size:14px;font-family:inherit;margin-top:4px;background:#fff';
+  const res = await Themed.fire({
+    title: 'ชื่ออำเภอน่าจะสะกดผิด',
+    html: `<div style="text-align:left;font-size:13px">
+      <div style="color:#64748b">ถ้าชื่อผิด ใบจริงจะไม่ได้ราคานี้ แต่ไปได้ราคาเก่าแทน — เลือกชื่อที่ถูกก่อนบันทึก</div>
+      <div style="max-height:320px;overflow:auto">${issues.map((x, i) => `
+        <label for="dn-${i}" style="display:block;margin-top:12px;font-weight:700">พิมพ์มาว่า <span style="color:#C00000">"${escapeHtml(x.name)}"</span> จ.${escapeHtml(x.province)}</label>
+        <select id="dn-${i}" style="${css}">
+          <option value="?">— เลือกชื่อที่ถูก —</option>
+          ${x.suggest.map((n, j) => `<option value="${j}">แก้เป็น "${escapeHtml(n)}" (มีในใบจริง)</option>`).join('')}
+          <option value="keep">ใช้ "${escapeHtml(x.name)}" ตามที่พิมพ์ (ตรวจแล้วว่าถูก)</option>
+        </select>`).join('')}</div>
+    </div>`,
+    icon: 'warning', showCancelButton: true, confirmButtonText: 'ใช้ชื่อที่เลือก', cancelButtonText: 'ยกเลิก', focusConfirm: false,
+    preConfirm: () => {
+      const el = Swal.getPopup()!;
+      const out: Record<string, string> = {};
+      for (let i = 0; i < issues.length; i++) {
+        const v = el.querySelector<HTMLSelectElement>(`#dn-${i}`)?.value ?? '?';
+        if (v === '?') { Swal.showValidationMessage(`ยังไม่ได้เลือกชื่อของ "${issues[i].name}"`); return false; }
+        out[issues[i].key] = v === 'keep' ? '' : issues[i].suggest[Number(v)];
+      }
+      return out;
+    },
+  });
+  return res.isConfirmed && res.value ? (res.value as Record<string, string>) : null;
+}
+
 // แจ้งเตือนแบบ toast มุมจอ
 export function notify(type: 'success' | 'error' | 'warning' | 'info', message: string) {
   Swal.fire({
