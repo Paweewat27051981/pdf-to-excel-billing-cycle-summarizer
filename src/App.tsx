@@ -618,6 +618,12 @@ function BranchesTab({ db, api, reload, showToast }: any) {
                   {syncPv && (
                     <div className="mt-2 bg-white border border-natural-border rounded-lg p-2 text-[11px]">
                       <div className="font-semibold text-brand-navy">เทียบแล้ว {syncPv.checked} ใบ{syncPv.noSource ? ` (อีก ${syncPv.noSource} ใบไม่มีข้อมูลจัสทรานให้เทียบ)` : ''} · จะปรับเอง {syncPv.auto.count} ใบ ({syncPv.auto.delta >= 0 ? '+' : ''}{money(syncPv.auto.delta)} บาท) · ต้องตรวจเอง {syncPv.review.count} ใบ · ทีมแก้เอง คงไว้ {syncPv.team.count} ใบ · รอบปิด ไม่แตะ {syncPv.closed.count} ใบ</div>
+                      {(syncPv.plates || []).length > 0 && (
+                        // r52: จัสทรานเปลี่ยนรถของใบที่บันทึกแล้ว
+                        <div className="mt-1 text-amber-900">🚚 จัสทรานเปลี่ยนทะเบียน {syncPv.plates.length} ใบ:{' '}
+                          {syncPv.plates.map((p: any) => `${p.docNo} ${p.from} → ${p.to} (${p.status === 'auto' ? `เปลี่ยนเอง ค่าเที่ยวเท่าเดิม${p.moved ? ` · ย้ายรายได้/รายการหักผูกใบ ${p.moved} รายการไปคันใหม่` : ''}` : p.status === 'closed' ? 'รอบปิด' : `ต้องตรวจ: ${p.reason}`})`).join(' · ')}
+                        </div>
+                      )}
                       {syncPv.rows.length > 0 && (
                         <div className="mt-1 max-h-72 overflow-auto">
                           <table className="w-full min-w-[640px]">
@@ -984,6 +990,7 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
     extracted: ExtractedTripDocument; fileName: string; preview: TripDocument;
     srcDocNo?: string;
     srcSig?: string; // ลายเซ็นข้อมูลจัสทรานชุดที่เปิดตรวจ (server ใช้แยกว่าใครแก้)
+    srcPlate?: string; // r52: ทะเบียนในจัสทรานชุดที่เปิดตรวจ (server ใช้แยกว่าทีมพิมพ์ทะเบียนต่างเอง หรือจัสทรานเปลี่ยนรถ)
     delivery?: {
       done: number; total: number;
       // เลขใบรับที่ยังไม่ส่งเสร็จ — แสดงให้คนตรวจเห็นว่าค้างจุดไหน
@@ -1213,14 +1220,14 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
       // 📦 ผู้ส่งที่ต้องกรอกกล่อง (ซี.พี.คอนซูเมอร์): เติมจำนวนจากจัสทรานให้ก่อน ทีมแก้เป็นกล่องจริงได้เหมือนเดิม
       const filled = fillBoxFromJastran(extracted.receipts, p.receipts, drift?.retypeBox || []);
       if (filled) { extracted = { ...extracted, receipts: filled }; p = await preview(extracted); }
-      setPending({ extracted, fileName, preview: p, srcDocNo, srcSig: d._sig, delivery });
+      setPending({ extracted, fileName, preview: p, srcDocNo, srcSig: d._sig, srcPlate: String(d.plateNo ?? ''), delivery });
     } catch (e: any) { showToast('error', e.message); }
   };
 
   const save = async (overwrite = false) => {
     if (!pending) return;
     try {
-      const saved = await api('/api/trips', 'POST', { extracted: pending.extracted, fileName: pending.fileName, branchId, overwrite, jastranNo: pending.srcDocNo, jastranSig: pending.srcSig });
+      const saved = await api('/api/trips', 'POST', { extracted: pending.extracted, fileName: pending.fileName, branchId, overwrite, jastranNo: pending.srcDocNo, jastranSig: pending.srcSig, jastranPlate: pending.srcPlate });
       const cy = saved?._cycle;
       const msg = saved?._overwritten ? `ทับใบเดิม + บันทึกเข้ารอบ "${cy?.name}" แล้ว`
         : saved?._cycleCreated ? `เปิดรอบ "${cy?.name}" อัตโนมัติ${saved._copiedOverrides ? ` (คัดลอกราคาเฉพาะรอบ ${saved._copiedOverrides} รายการ)` : ''} + บันทึกแล้ว` : `บันทึกเข้ารอบ "${cy?.name}" แล้ว`;
@@ -1290,7 +1297,9 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
   const returnFeeDocs = docs.filter(returnFeePending);
   // "จำนวน 161 → 150 ชิ้น · ฿1,300 → ฿1,250" (จำนวนเท่าเดิม = สลับชื่อสินค้า/ใบรับ)
   const driftText = (x: any) => [
-    x.savedQty !== x.nowQty ? `จำนวน ${qtyFmt(x.savedQty)} → ${qtyFmt(x.nowQty)} ชิ้น` : `จำนวนรวมเท่าเดิม ${qtyFmt(x.nowQty)} ชิ้น แต่รายการข้างในเปลี่ยน`,
+    // r52: จัสทรานเปลี่ยนรถ (ปรับเองได้ = รอบดึงถัดไปเปลี่ยนให้ ไม่ต้องกด)
+    x.plateFrom ? `ทะเบียน ${x.plateFrom} → ${x.plateTo}${x.plateStatus === 'auto' ? ' (ค่าเที่ยวเท่าเดิม แต่ย้ายไปจ่ายคันใหม่ พร้อมรายได้/รายการหักที่ผูกเลขใบนี้ — ระบบเปลี่ยนให้ตอนดึงข้อมูลรอบถัดไป หรือกด ⚡ ปรับใบที่พร้อมทั้งหมด)' : ''}` : '',
+    x.plateOnly ? '' : x.savedQty !== x.nowQty ? `จำนวน ${qtyFmt(x.savedQty)} → ${qtyFmt(x.nowQty)} ชิ้น` : `จำนวนรวมเท่าเดิม ${qtyFmt(x.nowQty)} ชิ้น แต่รายการข้างในเปลี่ยน`,
     x.added ? `เพิ่ม ${x.added} จุด` : '', x.removed ? `นำออก ${x.removed} จุด` : '',
     x.needBox ? 'ค่าเที่ยวใหม่รอจำนวนกล่อง' : x.oldAmount !== x.newAmount ? `ค่าเที่ยว ฿${money(x.oldAmount)} → ฿${money(x.newAmount)}` : 'ค่าเที่ยวไม่เปลี่ยน',
   ].filter(Boolean).join(' · ');
@@ -1299,15 +1308,16 @@ function JastranTab({ db, cycle, cycleTrips, api, branchId, reload, gotoCycle, s
   const syncAll = async () => {
     try {
       const pv = await api(`/api/jastran/sync-preview?branchId=${encodeURIComponent(branchId)}`, 'GET');
-      if (!pv.auto.count) { showToast('warning', 'ไม่มีใบที่พร้อมปรับแล้ว'); return; }
+      const plateAuto = (pv.plates || []).filter((p: any) => p.status === 'auto').length;   // r52 ทะเบียนเปลี่ยน (ยอดเงินไม่เปลี่ยน)
+      if (!pv.auto.count && !plateAuto) { showToast('warning', 'ไม่มีใบที่พร้อมปรับแล้ว'); return; }
       const ok = await confirmAction({
-        title: `ปรับ ${pv.auto.count} ใบตามจัสทราน?`,
-        text: `ทุกใบของสาขานี้ตั้งแต่ ${fmtD(pv.from)} ที่จำนวนไม่ตรงจัสทราน · ยอดค่าเที่ยวรวมเปลี่ยน ${pv.auto.delta >= 0 ? '+' : ''}${money(pv.auto.delta)} บาท · อีก ${pv.review.count} ใบต้องตรวจเอง (ไม่แตะ)`,
+        title: `ปรับ ${pv.auto.count + plateAuto} ใบตามจัสทราน?`,
+        text: `ทุกใบของสาขานี้ตั้งแต่ ${fmtD(pv.from)} ที่จำนวนไม่ตรงจัสทราน ${pv.auto.count} ใบ · ยอดค่าเที่ยวรวมเปลี่ยน ${pv.auto.delta >= 0 ? '+' : ''}${money(pv.auto.delta)} บาท${plateAuto ? ` · เปลี่ยนทะเบียนตามจัสทราน ${plateAuto} ใบ (ค่าเที่ยวเท่าเดิม แต่ย้ายไปจ่ายคันใหม่ พร้อมรายได้/รายการหักที่ผูกเลขใบ)` : ''} · อีก ${pv.review.count} ใบต้องตรวจเอง (ไม่แตะ)`,
         confirmText: 'ปรับตามจัสทราน',
       });
       if (!ok) return;
       const r = await api('/api/jastran/sync-apply', 'POST', { branchId });
-      showToast('success', `ปรับแล้ว ${r.count} ใบ · ยอดรวมเปลี่ยน ${r.delta >= 0 ? '+' : ''}${money(r.delta)} บาท`);
+      showToast('success', `ปรับแล้ว ${r.count} ใบ · ยอดรวมเปลี่ยน ${r.delta >= 0 ? '+' : ''}${money(r.delta)} บาท${r.plateCount ? ` · เปลี่ยนทะเบียน ${r.plateCount} ใบ` : ''}`);
       setDocs((prev) => prev.map((x: any) => (x._drift?.scoped && x._drift.status === 'auto' ? { ...x, _drift: null } : x)));
       reload();
     } catch (e: any) { showToast('error', e.message); }
@@ -2288,8 +2298,12 @@ const TripCard: React.FC<{ trip: TripDocument; onDelete: () => void; onUndoSync?
       {trip.warnings.length > 0 && <div className="mt-1 text-[11px] text-[#9C0006]">⚠️ {trip.warnings.join(' · ')}</div>}
       {sync && (
         <div className="mt-1 text-[11px] text-sky-900 bg-sky-50 border border-sky-200 rounded-lg px-2 py-1 flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span title={(trip.syncLog || []).map((l) => `${fmtNoteAt(l.at)} ${l.note || 'ปรับตามจัสทราน'} ${l.fromQty}→${l.toQty} ชิ้น ฿${l.fromAmount}→฿${l.toAmount} (${l.by})`).join('\n')}>
-            🔄 {sync.note || 'ปรับตามจัสทราน'}: {qtyFmt(sync.fromQty)} → {qtyFmt(sync.toQty)} ชิ้น · ฿{money(sync.fromAmount)} → ฿{money(sync.toAmount)} <span className="text-natural-muted">({sync.by} {fmtNoteAt(sync.at)})</span>
+          <span title={(trip.syncLog || []).map((l) => l.fromPlate ? `${fmtNoteAt(l.at)} ${l.note} (${l.by})` : `${fmtNoteAt(l.at)} ${l.note || 'ปรับตามจัสทราน'} ${l.fromQty}→${l.toQty} ชิ้น ฿${l.fromAmount}→฿${l.toAmount} (${l.by})`).join('\n')}>
+            {sync.fromPlate
+              // r52: เปลี่ยนทะเบียนตามจัสทราน (จำนวน/ยอดเงินเท่าเดิม)
+              ? <>🚚 {sync.note} · ค่าเที่ยว ฿{money(sync.toAmount)} เท่าเดิม (ย้ายไปจ่ายคันใหม่)</>
+              : <>🔄 {sync.note || 'ปรับตามจัสทราน'}: {qtyFmt(sync.fromQty)} → {qtyFmt(sync.toQty)} ชิ้น · ฿{money(sync.fromAmount)} → ฿{money(sync.toAmount)}</>}
+            {' '}<span className="text-natural-muted">({sync.by} {fmtNoteAt(sync.at)})</span>
           </span>
           {trip.syncHold && <b className="text-amber-700">⏸ หยุดปรับอัตโนมัติใบนี้</b>}
           {onUndoSync && trip.syncPrev && <button type="button" onClick={onUndoSync} className="border border-sky-400 text-sky-800 bg-white rounded-full px-2 py-0.5 font-semibold">↩ ย้อนกลับ</button>}

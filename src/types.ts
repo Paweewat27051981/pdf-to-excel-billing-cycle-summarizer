@@ -278,6 +278,7 @@ export interface JastranSyncLog {
   at: string; by: string;                 // เมื่อไร / โดยใคร ("อัตโนมัติ" หรือชื่อบัญชี)
   fromQty: number; toQty: number;         // ยอดชิ้นทั้งใบ
   fromAmount: number; toAmount: number;   // ค่าเที่ยว
+  fromPlate?: string; toPlate?: string;   // r52: เปลี่ยนทะเบียนตามจัสทราน
   note?: string;
 }
 export interface TripDocument {
@@ -318,6 +319,9 @@ export interface TripDocument {
   //   no = เลขใบในจัสทราน (คนแก้เลขใบตอนตรวจได้) · sig = ลายเซ็นจำนวน ('' = ไม่รู้) · edited = ทีมบันทึกต่างจากจัสทราน
   jastranSeen?: { no: string; sig: string; edited: boolean };
   syncHold?: boolean;                // คนกดย้อนกลับ -> หยุดปรับใบนี้อัตโนมัติ รอคนตัดสินใจ
+  // r52: ทะเบียนในจัสทราน "ตอนบันทึก/เปลี่ยนตามล่าสุด" — จัสทรานยังเป็นค่านี้ = ทีมตั้งใจบันทึกทะเบียนต่างไว้ (ไม่เปลี่ยนตาม)
+  //   ไม่มีค่า (ใบก่อน r52) = ไม่รู้ -> ยึดจัสทรานล่าสุด (เจ้าของเคาะ 23 ธ.ค.69)
+  jastranPlateSeen?: string;
 }
 
 // ---------------------------------------------------------------------------

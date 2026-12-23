@@ -515,18 +515,20 @@ async function startServer() {
   };
 
   // 📅 r50: หาเลขใบในไฟล์จัสทราน "วันอื่น" (จัสทรานเปลี่ยนวันที่ใบ -> ใบย้ายไปอยู่ไฟล์วันใหม่)
-  //   ค้นเฉพาะ ±MOVE_WINDOW_DAYS วัน (agent ดึงย้อนหลัง 20 วัน — ไฟล์นอกช่วงนี้ไม่ถูกเขียนใหม่แล้ว)
+  //   ค้นเฉพาะ ±MOVE_WINDOW_DAYS วัน (agent ดึงย้อนหลัง 35 วันตั้งแต่ r52 เดิม 20 — ไฟล์นอกช่วงนี้ไม่ถูกเขียนใหม่แล้ว)
   //   ⚠️ เชื่อเฉพาะใบจากไฟล์ที่ "สดพอ" (ตรวจรายใบจาก _receivedAt ของไฟล์ที่ใบมาจริง):
   //      (ก) รับมาไม่เก่ากว่าไฟล์วันที่เปิดดูเกิน MOVE_FRESH_MS = รอบดึงเดียวกัน  หรือ
   //      (ข) ไฟล์ "หลุดช่วงดึงย้อนหลัง" แล้ว (รับครั้งสุดท้ายตอนวันนั้นเก่า ≥ MOVE_FROZEN_DAYS วัน)
   //          = agent เลิกดึงวันนั้นตามปกติ ไม่ใช่ agent เสีย (ไม่งั้นใบย้ายไปวันก่อนหน้า
-  //          จะกลับเป็นกรอบแดงทันทีที่วันนั้นหลุดช่วง 20 วัน — รีวิว r50)
+  //          จะกลับเป็นกรอบแดงทันทีที่วันนั้นหลุดช่วงดึงย้อนหลัง — รีวิว r50)
   //      ไฟล์ค้างแบบอื่น (แหล่งเลิกส่ง/agent เสีย) อาจยังมีใบที่จัสทรานยกเลิกแล้ว -> ถ้าเชื่อ จะกลบคำเตือนจ่ายซ้ำของจริง
   //   ใบที่จัสทรานยกเลิก (_docCancelled) ไม่นับว่าเจอ
   //   อ่านไฟล์ผ่าน cache (ตาม mtime/size) — ใบยกเลิกจริงที่ค้างอยู่จะทำให้ค้นทุกครั้งที่เปิดวันนั้น (รีวิว r50)
-  const MOVE_WINDOW_DAYS = 20;
+  // ⚠️ ต้องตรงกับ PULL_DAYS ใน auto-pull.bat / watch-pull-request.bat (repo KPI jastran-agent) — เปลี่ยนที่หนึ่ง ต้องเปลี่ยนอีกที่
+  //   r52 (23 ธ.ค.69): 20 -> 35 วัน (เจ้าของสั่ง ให้ครอบงวดที่ยังเปิดอยู่ ใบเก่าที่จัสทรานแก้จะได้ตามทัน)
+  const MOVE_WINDOW_DAYS = 35;
   const MOVE_FRESH_MS = 90 * 60 * 1000;   // pull ทุกชั่วโมง -> เผื่อพลาด 1 รอบ
-  const MOVE_FROZEN_DAYS = 18;            // agent ดึงย้อนหลัง 20 วัน (PULL_DAYS ใน auto-pull.bat) เผื่อ 2 วัน
+  const MOVE_FROZEN_DAYS = 33;            // agent ดึงย้อนหลัง 35 วัน (PULL_DAYS) เผื่อ 2 วัน
   const JB_FILE_RE = /^jb-(\d{4}-\d{2}-\d{2})(?:__[a-z0-9_-]{1,20})?\.json$/;
   const dayCache = new Map<string, { sig: string; docs: any[]; receivedAt: string }>();
   const readDayCached = async (date: string, files: string[]) => {
@@ -810,6 +812,31 @@ async function startServer() {
           }
         }
       } catch (e: any) { console.error('[return-fee:auto] ตอนรับข้อมูลจัสทราน ล้มเหลว:', e.message); }
+      // 🚚 r52: ใบที่บันทึกแล้ว แต่จัสทรานเปลี่ยนรถ -> เปลี่ยนทะเบียนตาม (ทุกสาขา งวดที่ยังเปิด เฉพาะยอดเงินไม่เปลี่ยน — ดู evalPlateSync)
+      //    ต้องทำก่อนปรับจำนวน: การปรับจำนวนคิดจากใบปัจจุบัน ถ้าทำทีหลังจะเขียนทะเบียนเดิมทับกลับ
+      //    เบรก: จัสทรานเปลี่ยนรถหลายใบผิดปกติในวันเดียว (เกณฑ์เดียวกับจำนวน) -> ไม่ปรับเอง รอคนดู
+      let plateMoved = 0, plateHeld = 0;
+      try {
+        const dayDocs = (await readDay(date)).docs;
+        const movedIds = await movedIntoDay(await getDb(), date, dayDocs);
+        const db = await getDb();   // จากนี้ไม่มี await จนกว่าจะเขียน
+        let checked = 0; const evs: PlateEval[] = [];
+        for (const t of db.tripDocuments.filter((x) => srcDatesOf(x)[0] === date || movedIds.has(x.id))) {
+          const jd = syncDocFor(dayDocs, t);
+          if (!jd) continue;
+          checked++;
+          const e = evalPlateSync(db, t, jd);
+          if (e) evs.push(e);
+        }
+        for (const e of evs) if (e.status === 'review') console.warn(`[plate-sync] ${e.trip.branchId} ${e.trip.documentNo} ${e.from} -> ${e.to} ไม่ปรับเอง: ${e.reason}`);
+        const ready = evs.filter((e) => e.status === 'auto');
+        // นับเฉพาะใบที่จะเปลี่ยนจริง — ใบต้องตรวจ/รอบปิด/ใบเก่าที่ต่างค้างอยู่ ไม่นับ (ไม่งั้นวันนั้นติดเบรกถาวร — รีวิว r52)
+        //   ติดเบรก: ยังกด "⚡ ปรับใบที่พร้อมทั้งหมด" หรือ "อัปเดตใบนี้" ที่หน้าดึงจัสทรานได้
+        if (ready.length && tooManyChanges(ready.length, checked)) {
+          plateHeld = ready.length;
+          console.warn(`[plate-sync] ${date}: จัสทรานเปลี่ยนทะเบียน ${ready.length}/${checked} ใบ มากผิดปกติ -> ไม่ปรับเอง`);
+        } else plateMoved = (await applyPlateSync(db, ready, 'อัตโนมัติ')).length;
+      } catch (e: any) { console.error('[plate-sync] ล้มเหลว:', e.message); }
       // 🔄 ใบที่บันทึกแล้ว แต่จัสทรานแก้จำนวน -> ปรับยอดสินค้า+ยอดเงินตาม (เฉพาะสาขาที่ตั้งวันเริ่มไว้)
       //    พลาดไม่ทำให้การรับข้อมูลล้ม — รอบดึงถัดไป (ทุกชั่วโมง) จะลองใหม่เอง
       let synced = 0, syncHeld = 0;
@@ -830,6 +857,7 @@ async function startServer() {
             perBranch.set(t.branchId, g); g.checked++; all.checked++;
             const e = evalJastranSync(db, t, jd);
             if (!e || e.status === 'team' || e.trip.syncHold || e.trip.jastranSeen?.edited) continue;   // ต่างอยู่ก่อนแล้ว ไม่ใช่การแก้รอบนี้
+            holdIfPlateReview(db, e, jd);   // r52: ทะเบียนต้องตรวจ -> จำนวนก็รอคนตรวจพร้อมกัน (ไม่ปรับครึ่งใบ)
             g.changing++; all.changing++;
             if (e.status === 'auto') g.ready.push(e);
           }
@@ -844,7 +872,7 @@ async function startServer() {
           synced = (await applyJastranSync(db, go, 'อัตโนมัติ')).length;
         }
       } catch (e: any) { console.error('[jastran-sync] ล้มเหลว:', e.message); }
-      res.json({ success: true, date, count: docs.length, returnFeeAdded, synced, syncHeld });
+      res.json({ success: true, date, count: docs.length, returnFeeAdded, synced, syncHeld, plateMoved, plateHeld });
     } catch (err: any) {
       console.error('[jastran/trips] error:', err);
       res.status(500).json({ error: err.message });
@@ -900,11 +928,14 @@ async function startServer() {
         });
       };
       const scopeBrA = scopeBranch ? dbA.branches.find((b) => b.id === scopeBranch) : undefined;
+      // r52: ใบที่สาขานี้บันทึกแล้วแสดงเสมอ — ต้องตรงกับ /trips
+      const savedHereA = new Set(scopeBranch ? dbA.tripDocuments.filter((t) => t.branchId === scopeBranch).map((t) => (t.documentNo || '').trim()).filter(Boolean) : []);
       const visibleTo = (d: any) => {
         if (unknownOnlyA) return isUnknownPlateA(d);      // หน้า "ทะเบียนไม่รู้จัก" — ทุกสาขาเห็นเท่ากัน
         if (!scopeBranch) return !isUnknownPlateA(d);
         // ใบรหัสต้นทางของสาขาอื่น (เช่น JB16 ที่เชียงใหม่) -> ไม่แสดง แม้รถลงทะเบียนไว้ทั้ง 2 สาขา
         if (!originAllowed(d?.documentNo, scopeBrA, dbA.branches)) return false;
+        if (savedHereA.has(String(d?.documentNo || '').trim())) return true;
         const owners = new Set(okOwnersA(d));
         // ทะเบียนอยู่สาขาเดียว -> ชี้ขาดได้
         if (owners.size === 1) return owners.has(scopeBranch);
@@ -1028,12 +1059,16 @@ async function startServer() {
       // กรองงวดที่ระดับใบ (documentDate) ไม่ใช่วันที่ของไฟล์ — ตรงกับตอนบันทึก
       const docs2 = cycQ ? docs.filter((d) => isDateInCycle(String(d?.documentDate || ''), cycQ)) : docs;
       const scopeBr = branchId ? db.branches.find((b) => b.id === branchId) : undefined;
+      // r52: ใบที่สาขานี้บันทึกไว้แล้ว -> แสดงเสมอ แม้จัสทรานเปลี่ยนเป็นรถที่ไม่ใช่ของสาขานี้
+      //   ไม่งั้นใบหายจากรายการ ทีมไม่เห็นคำเตือน "ทะเบียนเปลี่ยน ต้องตรวจ" (เงินค้างคันเดิมเงียบ ๆ)
+      const savedHere = new Set(branchId ? db.tripDocuments.filter((t) => t.branchId === branchId).map((t) => (t.documentNo || '').trim()).filter(Boolean) : []);
       const visible = unknownOnly
         ? docs2.filter(isUnknownPlate)
         : branchId
         ? docs2.filter((d) => {
             // ใบรหัสต้นทางของสาขาอื่น -> ไม่แสดง (สาขาที่คิดเงิน = ตาม JB+2 หลัก ไม่ใช่ทะเบียนรถ)
             if (!originAllowed(d?.documentNo, scopeBr, db.branches)) return false;
+            if (savedHere.has(String(d?.documentNo || '').trim())) return true;
             const owners = new Set(okOwners(d));
             // ทะเบียนอยู่สาขาเดียว -> ชี้ขาดได้
             if (owners.size === 1) return owners.has(branchId);
@@ -1090,16 +1125,34 @@ async function startServer() {
       const driftOf = (d: any) => {
         const t = savedByNo.get(norm(d.documentNo));
         if (!t || (t.jastranSeen?.no && t.jastranSeen.no !== norm(d.documentNo))) return null;
-        const e = evalJastranSync(db, t, d);
-        if (!e || e.status === 'team') return null;   // ทีมแก้เอง จัสทรานไม่ได้แก้ = ไม่ต้องเตือน
+        const e0 = evalJastranSync(db, t, d);
+        const e = e0 && e0.status !== 'team' ? e0 : null;   // ทีมแก้เอง จัสทรานไม่ได้แก้ = ไม่ต้องเตือน
+        const p = evalPlateSync(db, t, d);                   // r52: จัสทรานเปลี่ยนรถ
+        if (!e && !p) return null;
+        // ทะเบียนที่ต้องเตือน: ปรับเองได้ = รอบดึงถัดไป (ทุกชั่วโมง) เปลี่ยนให้ · ต้องตรวจ = คนกด "อัปเดตใบนี้" แล้ว "ทับใบเดิม"
+        const plate = p ? { plateFrom: p.from, plateTo: p.to, plateStatus: p.status, plateReason: p.reason } : {};
+        const row = e ? syncRow(db, e) : {
+          docNo: t.documentNo, date: t.documentDate, plate: t.plateNo, cycleId: t.cycleId,
+          cycleName: db.cycles.find((c) => c.id === t.cycleId)?.name || '',
+          savedQty: t.totalQty, nowQty: t.totalQty, savedCount: (t.receipts || []).length, nowCount: (t.receipts || []).length,
+          added: 0, removed: 0, plateOnly: true,
+          oldAmount: t.tripAmount, needBox: false, newAmount: p!.newAmount ?? t.tripAmount, delta: round2((p!.newAmount ?? t.tripAmount) - t.tripAmount),
+          status: p!.status, reason: p!.reason,
+        };
+        // จำนวนปรับเองได้ แต่ทะเบียนต้องตรวจ -> ทั้งใบต้องตรวจ (ไม่ปรับครึ่งเดียว)
+        const status = p && p.status !== 'auto' && row.status === 'auto' ? p.status : row.status;
+        // เหตุผลครบทั้งสองเรื่อง (จำนวน + ทะเบียน) — คนตรวจต้องเห็นว่าติดอะไรบ้าง
+        const reason = [...new Set([row.reason, p && p.status !== 'auto' ? p.reason : ''].filter(Boolean))].join(' · ');
         return {
-          ...syncRow(db, e), scoped: inSyncScope(db, e.trip), retypeBox: e.retypeBox,
+          ...row, ...plate, status, reason, scoped: inSyncScope(db, t), retypeBox: e?.retypeBox || [],
           // ใบเดิม + จำนวนใหม่ (คงปลายทาง/กล่องที่ทีมแก้ไว้) -> หน้าตรวจเปิดด้วยชุดนี้ ยอดจึงตรงกับที่แสดงบนแถบเตือน
-          fileName: e.trip.fileName,
+          //   ทะเบียน: ใช้ของจัสทรานล่าสุดเมื่อจัสทรานเปลี่ยนรถ (r52)
+          fileName: t.fileName,
           extracted: {
-            documentNo: e.trip.documentNo, documentDate: e.trip.documentDate, plateNo: e.trip.plateNo,
-            provinceRaw: e.trip.provinceRaw, districtRaw: e.trip.districtRaw,
-            rateChoice: e.trip.rateChoiceLocked ?? undefined, docNote: e.trip.docNote, receipts: e.receipts,
+            documentNo: t.documentNo, documentDate: t.documentDate, plateNo: p ? p.to : t.plateNo,
+            provinceRaw: t.provinceRaw, districtRaw: t.districtRaw,
+            rateChoice: t.rateChoiceLocked ?? undefined, docNote: t.docNote,
+            receipts: e ? e.receipts : (t.receipts || []).map(savedToExtracted),
           },
         };
       };
@@ -1208,7 +1261,7 @@ async function startServer() {
           if (String(t.fileName || '') !== `จัสทราน ${date}`) return false;
           // ต้องอยู่งวดที่กำลังเปิดดูด้วย (Codex P2)
           //   docs ถูกกรองด้วย cycQ อยู่แล้ว (บรรทัด ~623) แต่ mineTrips เอาทุกงวด
-          //   ไฟล์ 1 วันมีใบข้ามงวดได้ (agent ดึงย้อนหลัง 20 วัน คร่อมรอยต่อ 15/16)
+          //   ไฟล์ 1 วันมีใบข้ามงวดได้ (agent ดึงย้อนหลังหลายวัน คร่อมรอยต่อ 15/16)
           //   ถ้าไม่กรอง จะเตือนให้ลบใบของงวดอื่นที่ไม่ได้เปิดดูอยู่
           if (cycQ && t.cycleId !== cycQ.id) return false;
           // ใบรับยังอยู่ในไฟล์ไหม -> อยู่ = ใบยังมีจริง (คนแค่แก้เลขใบ) ไม่ใช่ถูกยกเลิก
@@ -1238,7 +1291,10 @@ async function startServer() {
         // เทียบจำนวนจุด/ชิ้นกับใบในวันใหม่ด้วย (รีวิว r50) — ย้ายวัน + แก้ของในใบพร้อมกัน ห้ามบอกว่า "ไม่ต้องทำอะไร"
         //   (เช่นย้ายบางจุดไปใบอื่นที่บันทึกแล้ว = จ่ายซ้ำ) -> ส่งข้อความความต่างไปให้หน้าจอขึ้นสีเหลือง
         const dr = driftOf(hit.doc);
-        const changed = dr ? `จุด ${dr.savedCount} -> ${dr.nowCount} · ชิ้น ${dr.savedQty} -> ${dr.nowQty}` : '';
+        const changed = !dr ? '' : [
+          'plateOnly' in dr && dr.plateOnly ? '' : `จุด ${dr.savedCount} -> ${dr.nowCount} · ชิ้น ${dr.savedQty} -> ${dr.nowQty}`,
+          'plateFrom' in dr && dr.plateFrom ? `ทะเบียน ${dr.plateFrom} -> ${dr.plateTo}` : '',   // r52
+        ].filter(Boolean).join(' · ');
         movedDate.push({ ...row, fromDate: String(t.documentDate || date), toDate: hit.documentDate, crossCycle, changed });
       }
 
@@ -2428,6 +2484,7 @@ async function startServer() {
   const syncMeta = (t: TripDocument) => ({
     ...(t.syncLog ? { syncLog: t.syncLog } : {}), ...(t.syncPrev ? { syncPrev: t.syncPrev } : {}), ...(t.syncHold ? { syncHold: true } : {}),
     ...(t.jastranSeen ? { jastranSeen: t.jastranSeen } : {}),
+    ...(t.jastranPlateSeen != null ? { jastranPlateSeen: t.jastranPlateSeen } : {}),
   });
   // คำนวณใบที่บันทึกแล้วใหม่ (ใช้ใบรับชุดเดิม หรือชุดที่ส่งมา) — ชุดฟิลด์เดียวกับ recalculate
   const recomputeSaved = (db: DatabaseState, cycle: BillingCycle, t: TripDocument, receipts?: ExtractedTripDocument['receipts']): TripDocument => {
@@ -2550,6 +2607,116 @@ async function startServer() {
     for (const x of done) { const l = x.syncLog![x.syncLog!.length - 1]; console.log(`[jastran-sync] ${x.branchId} ${x.documentNo} ${l.fromQty}->${l.toQty} ชิ้น ฿${l.fromAmount}->฿${l.toAmount} (${by})`); }
     return done;
   }
+
+  // ===================== 🚚 ทะเบียนตามจัสทราน (r52, 23 ธ.ค.69) =====================
+  // เจ้าของเคาะ: "ให้แก้ไขในระบบอัตโนมัติ เลย ยึดทะเบียนที่จัสทรานอัพเดท ล่าสุด"
+  //   เคสจริง JB0326110487: บันทึก 8 ธ.ค. ผฉ-3101 -> จัสทรานเปลี่ยนเป็น ผฉ-302 วันที่ 15 ธ.ค. -> ฿1,598 ค้างคันเดิม
+  //   (เดิมการปรับตามจัสทรานดูแค่จำนวน ไม่ดูทะเบียนเลย)
+  // ปรับเองเมื่อ "ยอดเงินไม่เปลี่ยนแน่นอน" = รถใหม่อยู่สาขาเดียวกัน + กลุ่มราคาเดียวกัน (ทะเบียนมีผลกับเงินผ่านกลุ่มราคาเท่านั้น — recomputeTrip)
+  //   ไม่งั้นให้คนตรวจ (รถไม่อยู่ในสาขา / กลุ่มราคาต่าง = เงินเปลี่ยน)
+  // ทีมแก้ทะเบียนเองตอนบันทึก แล้วจัสทรานยังเป็นค่าเดิม (jastranPlateSeen) = ทีมตั้งใจ -> คงไว้
+  type PlateEval = {
+    trip: TripDocument; from: string; to: string; jastranPlate: string; vehicle: Vehicle | null;
+    moved: DeductionEntry[];   // รายได้/รายการหักที่ผูกเลขใบนี้ + ทะเบียนเดิม -> ย้ายตามไปคันใหม่
+    newAmount: number | null;   // ค่าเที่ยวถ้าใช้รถคันใหม่ (เฉพาะกลุ่มราคาต่าง — ไว้โชว์ให้คนตรวจ)
+    status: 'auto' | 'review' | 'closed'; reason: string;
+  };
+  const activeVehicleOf = (db: DatabaseState, branchId: string, plate: string) =>
+    db.vehicles.find((v) => v.branchId === branchId && v.status === 'active' && normPlate(v.plateNo) === normPlate(plate)) || null;
+  function evalPlateSync(db: DatabaseState, t: TripDocument, jd: any): PlateEval | null {
+    if (!jd || jd._docCancelled === true) return null;          // ใบยกเลิกในจัสทราน มีแถบเตือนแยกแล้ว
+    const jp = String(jd.plateNo || '').trim();
+    if (!normPlate(jp) || normPlate(jp) === normPlate(t.plateNo)) return null;
+    if (t.jastranPlateSeen != null && normPlate(t.jastranPlateSeen) === normPlate(jp)) return null;   // จัสทรานไม่ได้เปลี่ยน ทีมตั้งใจบันทึกต่าง
+    const cycle = db.cycles.find((c) => c.id === t.cycleId);
+    if (!cycle) return null;
+    const v = activeVehicleOf(db, t.branchId, jp);
+    const docNo = (t.documentNo || '').trim();
+    const moved = docNo ? db.deductions.filter((d) => !d.planId && d.branchId === t.branchId && d.cycleId === t.cycleId
+      && (d.docNo || '').trim() === docNo && normPlate(d.plateNo) === normPlate(t.plateNo)) : [];
+    const base = { trip: t, from: t.plateNo, to: v?.plateNo || jp, jastranPlate: jp, vehicle: v, moved, newAmount: null as number | null };
+    if (cycle.status === 'closed') return { ...base, status: 'closed', reason: `รอบ "${cycle.name}" ปิดแล้ว — ไม่แก้ย้อนหลัง` };
+    if (!v) return { ...base, status: 'review', reason: `ทะเบียน ${jp} ไม่มีในรถของสาขานี้ — ถามทีมว่าคันไหนวิ่งจริง หรือเพิ่มรถที่หน้า "รถ & คนขับ"` };
+    const g0 = activeVehicleOf(db, t.branchId, t.plateNo)?.rateGroup || '';
+    const g1 = v.rateGroup || '';
+    if (g0 !== g1) {
+      const next = recomputeSaved(db, cycle, { ...t, plateNo: v.plateNo });
+      return { ...base, newAmount: next.tripAmount, status: 'review', reason: `กลุ่มราคาต่างกัน (${g0 || 'ไม่ระบุ'} → ${g1 || 'ไม่ระบุ'}) ค่าเที่ยวอาจเปลี่ยน — กด "อัปเดตใบนี้" ตรวจแล้ว "ทับใบเดิม"` };
+    }
+    // ใบก่อนวันเริ่มปรับอัตโนมัติของสาขา (ขอบเขตเดียวกับปรับจำนวน r49) = งวดที่อาจโอนเงินไปแล้ว
+    //   ย้ายเงินข้ามคนขับย้อนหลังเองไม่ได้ (กฎเจ้าของ 16 ธ.ค.69 "ห้ามแตะยอดงวดเก่า") -> ให้คนตรวจ
+    if (!inSyncScope(db, t)) {
+      const f = db.branches.find((b) => b.id === t.branchId)?.jastranSyncFrom;
+      return { ...base, status: 'review', reason: `ใบลงวันที่ก่อนวันเริ่มปรับอัตโนมัติของสาขา (${f ? f : 'ยังไม่เปิด'}) — งวดนี้อาจโอนเงินไปแล้ว ตรวจก่อนแล้วกด "อัปเดตใบนี้" → "ทับใบเดิม"` };
+    }
+    return { ...base, status: 'auto', reason: '' };
+  }
+  // แก้ในหน่วยความจำทั้งหมดก่อน await แรก (แพทเทิร์นเดียวกับ applyJastranSync) — ระหว่างรอเขียน คำขออื่น (ทับใบ/ลบ/ปรับจำนวน)
+  //   เห็นข้อมูลชุดใหม่แล้ว จึงไม่มีการเอาใบเก่ากลับมาเขียนทับ (รีวิว r52)
+  // เขียน: รายการหัก/รายได้ก่อน แล้วค่อยใบ — ใบล้มตอนเขียน รอบดึงถัดไปทำต่อเองได้ (รายการที่ย้ายแล้วอยู่ทะเบียนใหม่ ไม่ย้ายซ้ำ)
+  //   กลับกัน (ใบสำเร็จ รายการล้ม) จะค้างถาวร เพราะรอบหน้าใบตรงจัสทรานแล้ว ไม่มีใครย้ายรายการให้
+  async function applyPlateSync(db: DatabaseState, evals: PlateEval[], by: string): Promise<TripDocument[]> {
+    const at = new Date().toISOString();
+    // ใช้ใบปัจจุบันใน db เท่านั้น — ใบถูกแก้ระหว่างเทียบ (ไม่ใช่ object เดิม) = ข้าม รอบหน้าค่อยเทียบใหม่
+    const ok = evals.filter((e) => e.status === 'auto' && e.vehicle && db.tripDocuments.find((x) => x.id === e.trip.id) === e.trip
+      && e.moved.every((d) => db.deductions.find((x) => x.id === d.id) === d));
+    if (!ok.length) return [];
+    const trips: TripDocument[] = ok.map((e) => ({
+      ...e.trip, plateNo: e.vehicle!.plateNo, driverName: e.vehicle!.driverName || '', jastranPlateSeen: e.jastranPlate,
+      syncLog: [...(e.trip.syncLog || []), {
+        at, by, fromQty: e.trip.totalQty, toQty: e.trip.totalQty, fromAmount: e.trip.tripAmount, toAmount: e.trip.tripAmount,
+        fromPlate: e.from, toPlate: e.vehicle!.plateNo, note: `เปลี่ยนทะเบียนตามจัสทราน ${e.from} → ${e.vehicle!.plateNo}`,
+      }].slice(-20),
+    }));
+    const deds: DeductionEntry[] = ok.flatMap((e) => e.moved.map((d) => ({ ...d, plateNo: e.vehicle!.plateNo })));
+    const oldDed = new Map(ok.flatMap((e) => e.moved).map((d) => [d.id, d]));
+    const dById = new Map(deds.map((d) => [d.id, d]));
+    const oldTrips = new Map(ok.map((e) => [e.trip.id, e.trip]));
+    const tById = new Map(trips.map((x) => [x.id, x]));
+    if (deds.length) db.deductions = db.deductions.map((d) => dById.get(d.id) || d);
+    db.tripDocuments = db.tripDocuments.map((x) => tById.get(x.id) || x);
+    // คืนค่าเฉพาะแถวที่เราเปลี่ยน และยังเป็นของเราอยู่ (ไม่ทับสิ่งที่คำขออื่นเพิ่ง/กำลังเขียน)
+    const undoTrips = () => { db.tripDocuments = db.tripDocuments.map((x) => (tById.get(x.id) === x ? oldTrips.get(x.id)! : x)); };
+    const undoDeds = () => { db.deductions = db.deductions.map((d) => (dById.get(d.id) === d ? oldDed.get(d.id)! : d)); };
+    if (deds.length) {
+      try { await saveRecords('deductions', deds); } catch (err) { undoDeds(); undoTrips(); throw err; }
+    }
+    // ระหว่างรอเขียนรายการหัก คำขออื่น (เช่น "ทับใบเดิม") อาจแทนใบในหน่วยความจำ+เขียนลง Firebase ไปแล้ว
+    //   -> เขียนเฉพาะใบที่ยังเป็นของเรา ไม่งั้นใบชุดเก่าของเราไปทับของใหม่ใน Firebase (Codex r52 P1)
+    const still = trips.filter((x) => db.tripDocuments.find((y) => y.id === x.id) === x);
+    if (still.length) {
+      try { await saveRecords('tripDocuments', still); }
+      catch (err) { undoTrips(); throw err; }   // รายการหักย้ายไปแล้ว (เขียนสำเร็จ) -> รอบหน้าย้ายใบตามได้เอง
+    }
+    const stillIds = new Set(still.map((x) => x.id));
+    // ใบที่ถูกข้าม: รายการผูกใบย้ายไปคันใหม่แล้ว -> ถ้าใบตอนนี้ไม่ได้อยู่คันใหม่ ต้องพารายการกลับ (ไม่งั้นใบกับรายการอยู่คนละคัน — Codex r52 รอบ 2)
+    //   ("ทับใบเดิม" ที่แทรกเข้ามาย้ายรายการเองแล้ว = object ไม่ใช่ของเรา ไม่แตะ)
+    const back: DeductionEntry[] = [];
+    for (const e of ok.filter((x) => !stillIds.has(x.trip.id))) {
+      const cur = db.tripDocuments.find((y) => y.id === e.trip.id);
+      if (!cur || normPlate(cur.plateNo) !== normPlate(e.vehicle!.plateNo)) {
+        for (const d of e.moved) if (db.deductions.find((x) => x.id === d.id) === dById.get(d.id)) back.push(d);
+      }
+      console.log(`[plate-sync] ${e.trip.documentNo} ถูกแก้ระหว่างบันทึก — ข้ามใบนี้ (ใช้ชุดที่คำขออื่นเพิ่งบันทึก)${back.length ? ` คืนรายการผูกใบ ${back.length}` : ''}`);
+    }
+    if (back.length) {
+      const bId = new Map(back.map((d) => [d.id, d]));
+      db.deductions = db.deductions.map((d) => (bId.has(d.id) && dById.get(d.id) === d ? bId.get(d.id)! : d));
+      try { await saveRecords('deductions', back); } catch (err: any) { console.error('[plate-sync] คืนรายการผูกใบไม่สำเร็จ (ต้องตรวจ):', back.map((d) => d.id).join(','), err.message); }
+    }
+    for (const e of ok.filter((x) => stillIds.has(x.trip.id))) console.log(`[plate-sync] ${e.trip.branchId} ${e.trip.documentNo} ${e.from} -> ${e.vehicle!.plateNo} ฿${e.trip.tripAmount} (ย้ายรายการผูกใบ ${e.moved.length}) (${by})`);
+    return still;
+  }
+  // จำนวนปรับเองได้ แต่ทะเบียนของใบเดียวกันต้องให้คนตรวจ -> ทั้งใบรอคนตรวจ (หน้าจอบอก "ต้องตรวจ" ต้องตรงกับที่ระบบทำจริง)
+  const holdIfPlateReview = (db: DatabaseState, e: SyncEval, jd: any, p?: PlateEval | null) => {
+    const pe = p === undefined ? evalPlateSync(db, e.trip, jd) : p;
+    if (e.status === 'auto' && pe?.status === 'review') { e.status = 'review'; e.reason = pe.reason; }
+  };
+  const plateRow = (db: DatabaseState, e: PlateEval) => ({
+    docNo: e.trip.documentNo, date: e.trip.documentDate, from: e.from, to: e.to,
+    cycleId: e.trip.cycleId, cycleName: db.cycles.find((c) => c.id === e.trip.cycleId)?.name || '',
+    amount: e.trip.tripAmount, newAmount: e.newAmount ?? e.trip.tripAmount, moved: e.moved.length, status: e.status, reason: e.reason,
+  });
   // หาใบจัสทรานของใบที่บันทึก สำหรับ "แก้ยอดเงิน" — ต้องเลขใบตรงเท่านั้น (เลขที่บันทึก หรือเลขต้นทางที่จำไว้ตอนบันทึก)
   //   ห้ามเดาจากใบรับ (ต่างจาก jastranDocForTrip): จัสทรานยกเลิกใบ A แล้วย้ายของไปใบ B ทะเบียนเดียวกัน
   //   ถ้าจับ A กับ B ได้ ใบ A จะถูกเขียนเป็นของใบ B = จ่ายซ้ำ (เคสจริง JB0226014470 -> JB0226014484)
@@ -2578,16 +2745,18 @@ async function startServer() {
     const movedDoc = new Map<string, any>();   // `${วันต้นทาง}|${เลขใบ}` -> ใบในวันใหม่
     for (const [src, nos] of lostBy) for (const [no, h] of await findDocsOnOtherDays(src, nos, dayAt.get(src) || '')) movedDoc.set(`${src}|${no}`, h.doc);
     const db = await getDb();   // อ่านใหม่หลังเปิดไฟล์ครบ -> จากนี้ไม่มี await จนกว่าจะเขียน
-    const items: SyncEval[] = []; let checked = 0, noSource = 0;
+    const items: SyncEval[] = []; const plates: PlateEval[] = []; let checked = 0, noSource = 0;
     for (const t of want(db)) {
       const src0 = srcDatesOf(t)[0];   // ไม่มีวันต้นทาง = ไม่ได้ค้นวันอื่น (Codex P2)
       const jd: any = findIn(t) || (src0 ? movedDoc.get(`${src0}|${t.jastranSeen?.no || (t.documentNo || '').trim()}`) : null) || null;
       if (!jd) { noSource++; continue; }
       checked++;
       const e = evalJastranSync(db, t, jd);
-      if (e) items.push(e);
+      const p = evalPlateSync(db, t, jd);   // r52 ทะเบียนเปลี่ยน (แยกจากจำนวน)
+      if (e) { holdIfPlateReview(db, e, jd, p); items.push(e); }
+      if (p) plates.push(p);
     }
-    return { db, items, checked, noSource };
+    return { db, items, plates, checked, noSource };
   }
   const syncRow = (db: DatabaseState, e: SyncEval) => ({
     docNo: e.trip.documentNo, date: e.trip.documentDate, plate: e.trip.plateNo,
@@ -2607,10 +2776,11 @@ async function startServer() {
       const set = (await getDb()).branches.find((b) => b.id === branchId)?.jastranSyncFrom || '';
       const from = String(req.query.from || set);
       if (!isYmd(from)) return res.status(400).json({ error: 'ต้องระบุวันที่เริ่ม (YYYY-MM-DD)' });
-      const { db, items, checked, noSource } = await collectJastranSync(branchId, from);
+      const { db, items, plates, checked, noSource } = await collectJastranSync(branchId, from);
       const rows = items.map((e) => syncRow(db, e)).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
       const sum = (st: string) => { const x = rows.filter((r) => r.status === st); return { count: x.length, delta: round2(x.reduce((a, r) => a + r.delta, 0)) }; };
-      res.json({ branchId, from, enabledFrom: set, checked, noSource, auto: sum('auto'), review: sum('review'), closed: sum('closed'), team: sum('team'), rows });
+      res.json({ branchId, from, enabledFrom: set, checked, noSource, auto: sum('auto'), review: sum('review'), closed: sum('closed'), team: sum('team'), rows,
+        plates: plates.map((p) => plateRow(db, p)) });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
@@ -2622,11 +2792,15 @@ async function startServer() {
       if (!branchId) return res.status(400).json({ error: 'ต้องระบุสาขา' });
       const from = (await getDb()).branches.find((b) => b.id === branchId)?.jastranSyncFrom || '';
       if (!isYmd(from)) return res.status(400).json({ error: 'สาขานี้ยังไม่ได้ตั้งวันที่เริ่มปรับตามจัสทราน (หน้า สาขา → พื้นที่)' });
-      const { db, items } = await collectJastranSync(branchId, from);
+      let { db, items, plates } = await collectJastranSync(branchId, from);
       const by = db.branches.find((b) => b.id === sess.branchId)?.name || sess.branchId;
+      // r52: ทะเบียนก่อน แล้วเทียบจำนวนใหม่ — ไม่งั้นใบที่ปรับจำนวน (คิดจากใบก่อนเปลี่ยนทะเบียน) จะเขียนทะเบียนเดิมทับกลับ
+      const plateDone = await applyPlateSync(db, plates, by);
+      if (plateDone.length) ({ db, items } = await collectJastranSync(branchId, from));
       const ready = items.filter((e) => e.status === 'auto');
       await applyJastranSync(db, ready, by);
-      res.json({ success: true, count: ready.length, delta: round2(ready.reduce((a, e) => a + e.next.tripAmount - e.trip.tripAmount, 0)), review: items.filter((e) => e.status === 'review').length });
+      res.json({ success: true, count: ready.length, delta: round2(ready.reduce((a, e) => a + e.next.tripAmount - e.trip.tripAmount, 0)), review: items.filter((e) => e.status === 'review').length,
+        plateCount: plateDone.length });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
@@ -2645,10 +2819,12 @@ async function startServer() {
       if (cycle.status === 'closed') return res.status(400).json({ error: `รอบ "${cycle.name}" ปิดแล้ว — ย้อนกลับไม่ได้` });
       // ราคาของงวดยังเชื่อได้ (งวดปัจจุบัน/ล็อกครบ) -> คิดใหม่ ให้ได้ราคาล่าสุดของงวดนั้น
       // ไม่ล็อก -> ใช้ยอดเดิมที่เก็บไว้ทั้งใบ ไม่คิดใหม่ (กันราคาปัจจุบันรั่วไปงวดเก่า)
-      const prev = t.syncPrev as TripDocument;
+      // ย้อนกลับ = เรื่องจำนวน — ทะเบียนคงตามปัจจุบัน (r52 อาจเปลี่ยนทะเบียนตามจัสทรานหลังปรับจำนวน; ชุดก่อนปรับยังเป็นทะเบียนเก่า)
+      const prev = { ...(t.syncPrev as TripDocument), plateNo: t.plateNo, driverName: t.driverName };
       const back = ratesNotLocked(db, cycle, prev) ? prev : recomputeSaved(db, cycle, prev);
       const out: TripDocument = {
         ...back, id: t.id, branchId: t.branchId, cycleId: t.cycleId, syncHold: true, ...(t.jastranSeen ? { jastranSeen: t.jastranSeen } : {}),
+        ...(t.jastranPlateSeen != null ? { jastranPlateSeen: t.jastranPlateSeen } : {}),
         syncLog: [...(t.syncLog || []), { at: new Date().toISOString(), by: me?.name || sess.branchId, fromQty: t.totalQty, toQty: back.totalQty, fromAmount: t.tripAmount, toAmount: back.tripAmount, note: 'ย้อนกลับ' }].slice(-20),
       };
       delete out.syncPrev;
@@ -3469,8 +3645,9 @@ async function startServer() {
   // บันทึก trip ที่ผ่าน Review (รับ extracted + คำนวณใหม่ฝั่ง server)
   app.post('/api/trips', async (req, res) => {
     try {
-      const { extracted, fileName, branchId, overwrite, jastranNo, jastranSig: sigSeen } = req.body as {
+      const { extracted, fileName, branchId, overwrite, jastranNo, jastranSig: sigSeen, jastranPlate: plateSeen } = req.body as {
         extracted: ExtractedTripDocument; fileName: string; branchId: string; overwrite?: boolean; jastranNo?: string; jastranSig?: string;
+        jastranPlate?: string;   // r52: ทะเบียนในจัสทรานชุดที่คนตรวจเปิดดู (ไฟล์อาจใหม่กว่าตอนกดบันทึก)
       };
       if (!branchId) return res.status(400).json({ error: 'ต้องระบุสาขา' });
       // guard เพดานหลวม: ใบจริงมี ~10-40 จุด; เกิน 1,000 = ข้อมูล parse เพี้ยน ไม่ใช่ใบจริง
@@ -3543,6 +3720,10 @@ async function startServer() {
           const now = jastranSig(jd), edited = !!mergeTrip(db, trip, jd).diff;
           // ตรงกับจัสทรานล่าสุด -> จบ · ไม่ตรง: จำชุดที่คนตรวจเห็นจริง (อาจเก่ากว่าไฟล์ล่าสุด ถ้า agent ส่งเข้ามาระหว่างตรวจ)
           trip.jastranSeen = { no, sig: edited ? String(sigSeen || '').slice(0, 16) : now, edited };
+          // r52: จำทะเบียนในจัสทรานตอนบันทึก -> ทีมพิมพ์ทะเบียนต่างจากจัสทราน (จัสทรานผิด) จะไม่ถูกเปลี่ยนกลับ
+          //   จนกว่าจัสทรานจะเปลี่ยนรถของใบนี้เอง (ดู evalPlateSync)
+          //   ใช้ทะเบียนชุดที่คนตรวจเห็น — ถ้า agent ส่งไฟล์ใหม่ (รถเปลี่ยน) ระหว่างตรวจ ใบจะยังตามจัสทรานล่าสุดได้
+          trip.jastranPlateSeen = String(typeof plateSeen === 'string' ? plateSeen : (jd.plateNo || '')).trim();
           break;
         }
       } catch (e: any) { console.error('[jastran-sync] จำข้อมูลตอนบันทึกไม่สำเร็จ:', e.message); }
@@ -3681,16 +3862,52 @@ async function startServer() {
       if (removedDupIds.length) db.tripDocuments = db.tripDocuments.filter((t) => !removedDupIds.includes(t.id));
       trip.isVerified = true;
       // ทับใบเดิม (เช่น ปรับตามจัสทราน) -> พกประวัติการปรับเดิมมาด้วย + จดครั้งนี้
+      // r52: ทับใบเดิมแล้วทะเบียนเปลี่ยน -> รายได้/รายการหักที่ผูกเลขใบนี้ (งวดเดียวกัน ไม่ใช่สัญญาผ่อน) ย้ายตามคันใหม่
+      //   กติกาเดียวกับ applyPlateSync — ไม่งั้นค่าเที่ยวไปคันใหม่ แต่รายได้เพิ่มของใบนี้ค้างจ่ายคันเดิม (รีวิว r52)
+      let movedDeds: DeductionEntry[] = [];
       if (dupsToRemove.length) {
         const o = dupsToRemove[0];
-        if (o.totalQty !== trip.totalQty || o.tripAmount !== trip.tripAmount || o.syncLog?.length) {
-          trip.syncLog = [...(o.syncLog || []), { at: new Date().toISOString(), by: db.branches.find((b) => b.id === getSession(req)?.branchId)?.name || 'ทีม', fromQty: o.totalQty, toQty: trip.totalQty, fromAmount: o.tripAmount, toAmount: trip.tripAmount, note: 'ทับใบเดิม' }].slice(-20);
+        const plateChanged = normPlate(o.plateNo) !== normPlate(trip.plateNo);
+        if (o.totalQty !== trip.totalQty || o.tripAmount !== trip.tripAmount || o.syncLog?.length || plateChanged) {
+          trip.syncLog = [...(o.syncLog || []), { at: new Date().toISOString(), by: db.branches.find((b) => b.id === getSession(req)?.branchId)?.name || 'ทีม', fromQty: o.totalQty, toQty: trip.totalQty, fromAmount: o.tripAmount, toAmount: trip.tripAmount,
+            ...(plateChanged ? { fromPlate: o.plateNo, toPlate: trip.plateNo } : {}), note: plateChanged ? `ทับใบเดิม (ทะเบียน ${o.plateNo} → ${trip.plateNo})` : 'ทับใบเดิม' }].slice(-20);
         }
+        const oNo = (o.documentNo || '').trim();
+        if (plateChanged && oNo && o.cycleId === trip.cycleId) {
+          movedDeds = db.deductions.filter((d) => !d.planId && d.branchId === o.branchId && d.cycleId === o.cycleId
+            && (d.docNo || '').trim() === oNo && normPlate(d.plateNo) === normPlate(o.plateNo)).map((d) => ({ ...d, plateNo: trip.plateNo }));
+        }
+      }
+      // r52: ย้ายรายการผูกใบ "ก่อน" เขียนใบ — ล้ม = ยังไม่ทับใบเลย (ใบเดิม+รายการอยู่คันเดิมครบ ให้กดใหม่)
+      //   saveRecords = Firebase update() หลาย path ในคำสั่งเดียว (ได้ทั้งชุดหรือไม่ได้เลย) จึงไม่มีกรณีย้ายไปบางรายการ
+      //   ถ้าเขียนใบก่อนแล้วรายการล้ม ใบจะไปคันใหม่ แต่รายการค้างคันเดิมถาวร (ใบตรงจัสทรานแล้ว ไม่มีรอบไหนย้ายให้) (Codex r52 P2)
+      const dedById = new Map(movedDeds.map((d) => [d.id, d]));
+      const dedOld = new Map(db.deductions.filter((d) => dedById.has(d.id)).map((d) => [d.id, d]));
+      const undoMovedDeds = () => { db.deductions = db.deductions.map((d) => (dedById.get(d.id) === d ? dedOld.get(d.id)! : d)); };
+      if (movedDeds.length) {
+        db.deductions = db.deductions.map((d) => dedById.get(d.id) || d);
+        try { await saveRecords('deductions', movedDeds); }
+        catch (e: any) {
+          undoMovedDeds();
+          for (const d of dupsToRemove) if (!db.tripDocuments.some((t) => t.id === d.id)) db.tripDocuments.push(d);   // คืนใบเดิมในหน่วยความจำ
+          console.error('[plate-sync] ทับใบ: ย้ายรายการผูกใบไม่สำเร็จ — ยังไม่ทับใบ:', e.message);
+          return res.status(500).json({ error: `ย้ายรายได้/รายการหักที่ผูกเลขใบ ${trip.documentNo} ไปทะเบียนใหม่ไม่สำเร็จ — ยังไม่ได้ทับใบ (ข้อมูลเดิมครบ) ลองกดอีกครั้ง` });
+        }
+        console.log(`[plate-sync] ทับใบ ${trip.documentNo}: ย้ายรายการผูกใบ ${movedDeds.length} รายการ -> ${trip.plateNo}`);
       }
       db.tripDocuments.push(trip);
       // เขียนใบใหม่ก่อน แล้วค่อยลบใบเดิม (Codex P2) — ถ้า crash กลางทาง จะเหลือ 2 ใบ (กู้ได้)
       // ดีกว่าลบก่อน-เขียนไม่ทัน = ข้อมูลหายถาวร
-      await saveRecord('tripDocuments', trip);           // เขียนใบใหม่ก่อน
+      try { await saveRecord('tripDocuments', trip); }   // เขียนใบใหม่ก่อน
+      catch (e) {
+        // ใบใหม่เขียนไม่ได้ -> พารายการผูกใบกลับคันเดิม (ไม่งั้นรายการไปคันใหม่ แต่ใบยังเป็นคันเดิม)
+        if (movedDeds.length) {
+          const back = movedDeds.map((d) => dedOld.get(d.id)!).filter(Boolean);
+          undoMovedDeds();
+          try { await saveRecords('deductions', back); } catch (e2: any) { console.error('[plate-sync] ทับใบล้ม + คืนรายการผูกใบไม่สำเร็จ (ต้องตรวจ):', trip.documentNo, e2.message); }
+        }
+        throw e;
+      }
       for (const id of removedDupIds) if (id !== trip.id) await removeRecord('tripDocuments', id); // แล้วลบเก่า
       // 🔁 ค่าขนกลับอัตโนมัติ: ใบนี้มีหมายเหตุ "มีค่าขนกลับ" ในจัสทรานไหม (อ่านไฟล์ของวันในใบ) -> บวกให้เลย
       //    พลาดไม่ทำให้การบันทึกใบล้ม (ใบบันทึกไปแล้ว) — ยังกดบวกเองที่หน้าดึงจัสทรานได้
